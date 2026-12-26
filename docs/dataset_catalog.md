@@ -1,6 +1,6 @@
 # Dataset Catalog & Management
 
-The built-in catalog (record schema `v0.2.0`) provides **277 original evaluation examples** across **11 benchmark categories** (35 in mathematics, 32 in safety, and 50 in multilingual, each split across two files; 20 in each other category), managed through `openbench.catalog.DatasetCatalog`.
+The built-in catalog (record schema `v0.2.0`) provides **297 original evaluation examples** across **11 benchmark categories** (35 in mathematics, 32 in safety and 50 in multilingual, each split across two files; 20 more in mathematics with marks for each step, in a folder of their own; and 20 in each other category), managed through `openbench.catalog.DatasetCatalog`.
 
 ---
 
@@ -10,6 +10,7 @@ The built-in catalog (record schema `v0.2.0`) provides **277 original evaluation
 | :--- | :--- | ---: | :--- |
 | **Reasoning** | `datasets/reasoning/sample.jsonl` | 20 | Syllogisms, scheduling constraints, arithmetic word problems, set theory, and rate problems. |
 | **Mathematics** | `datasets/mathematics/sample.jsonl`, `datasets/mathematics/hard.jsonl` | 35 | Algebra, calculus (derivatives/integrals), linear algebra, modular arithmetic, geometry, probability, combinatorics, ratios, and multi-step word problems. |
+| **Mathematics, with steps** | `datasets/steps/mathematics/steps.jsonl` | 20 | The category is `mathematics` too. Each task asks for the working and has a [checklist](checklists.md) for the steps and the result. See [maths with marks for each step](#maths-with-marks-for-each-step). |
 | **Coding** | `datasets/coding/sample.jsonl` | 20 | Python standard library, data structures, time complexity, SQL clauses, Git, and HTTP semantics. |
 | **Debugging** | `datasets/debugging/sample.jsonl` | 20 | Root-cause identification for mutable default args, IEEE 754 floats, late binding, SQL NULLs, and C buffers. |
 | **Instruction Following** | `datasets/instruction_following/sample.jsonl` | 20 | Strict formatting constraints, casing transformations, custom delimiters, and sorting. |
@@ -78,6 +79,44 @@ person has marked these tasks yet.
 | Says no in a friendly way | Is friendly | Two things in one point: a friendly reply that never says no can't be marked. |
 | Gives the 30-day limit as the reason | Says that returns close 30 days after delivery | A reply can name the limit without refusing anything. |
 | Has no more than 60 words | Says sorry that something is wrong | Counting words by eye goes wrong. |
+
+### Maths with marks for each step
+
+*New in v0.6.0, not yet on PyPI.*
+
+The other maths tasks have one final answer each. A model that reasons well and slips in the last line gets the same 0
+there as one that guesses. The 20 tasks in `datasets/steps/mathematics/steps.jsonl` ask for the working, and each has a
+[checklist](checklists.md) with the steps a teacher would give marks for. They go from school to the first year at
+university:
+
+| Level | Tasks | Topics |
+| --- | --- | --- |
+| `easy` | 036 to 040 | Percentages, means, areas, speeds, sharing |
+| `medium` | 041 to 049 | Sequences, probability, counting, roots, circles, curves, areas, a proof, a mistake to find |
+| `hard` | 050 to 055 | Integration by parts, linear systems, matrix powers, divisibility, limits, a differential equation |
+
+- **A point says what has to be reached, not how.** It names a usual step and leaves room for another right way, such as
+  counting cases in place of inclusion and exclusion.
+- **The result is a must-pass point,** because a wrong result isn't a solved task. So `checklist_solved` says how many
+  tasks a model got right with its working, and `checklist` says how far it came on the others. The proof has no result.
+  Its must-pass point is the argument that covers every integer.
+- **A result without working isn't solved either.** It earns the marks for the result only.
+
+The points are marked by a judge model or by people:
+
+```bash
+openbench run --dataset datasets/steps/mathematics/steps.jsonl --provider ollama --model MODEL --metrics checklist_solved checklist --judge-model ollama=JUDGE
+```
+
+`exact_match` and `accuracy` say nothing about these tasks: the sample answer is a whole solution, and nobody writes the
+same one. That is why the set has a folder of its own: a run over `datasets/mathematics` has the 35 tasks with one
+final answer.
+
+Every result, and every number that a point names, was worked out twice, the second time by a program that doesn't use
+the first solution. Then the points were tried on 100 answers: usual solutions, solutions by unusual routes, solutions with a slip at the
+end, and bare results. Every right solution got all its marks, by whichever route. Solutions with a slip kept 73% of the
+marks on average, and bare results got 33%, and none of these counted as solved. All of this marking was automated, and
+no person has marked these tasks yet.
 
 ---
 
