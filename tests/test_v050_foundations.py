@@ -5,10 +5,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import subprocess
 import sys
 import textwrap
 import threading
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -666,11 +669,23 @@ def test_quiet_exit_without_real_stdout(monkeypatch):
 
 
 def test_real_model_check_script_runs_with_mock(tmp_path):
+    output = tmp_path / "out"
     proc = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "real_model_check.py"), "--provider", "mock", "--model", "a",
-         "--model-b", "b", "--dataset", str(SAMPLE), "--output", str(tmp_path / "out")],
+         "--model-b", "b", "--dataset", str(SAMPLE), "--output", str(output)],
         capture_output=True, text=True, timeout=300, cwd=str(ROOT),
         env={**__import__("os").environ, "PYTHONPATH": str(ROOT / "src")},
     )
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
     assert "REAL-MODEL CHECK PASSED" in proc.stdout
+    assert "Dashboard root: 200" in proc.stdout
+    assert "Dashboard run page: 200" in proc.stdout
+    port = re.search(r"Dashboard root: 200 http://127\.0\.0\.1:(\d+)/", proc.stdout).group(1)
+    with pytest.raises((OSError, urllib.error.URLError)):
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
+    ranking = json.loads((output / "ranking.json").read_text(encoding="utf-8"))
+    assert len(ranking["arms"]) == 2
+    assert "observed_rank" in ranking["models"][0]
+    assert "<html" in (output / "ranking.html").read_text(encoding="utf-8")
+    judge = json.loads((output / "judge.json").read_text(encoding="utf-8"))
+    assert judge["analysis"] == "llm_judge_pairwise"
