@@ -185,29 +185,38 @@ def run_checks(provider: str, model: str, model_b: str | None, endpoint: str | N
                     problems.append("ranking report does not contain two arms")
             except (OSError, json.JSONDecodeError) as exc:
                 problems.append(f"ranking report is not valid JSON: {exc}")
+        elif fmt == "html":
+            try:
+                html_text = report.read_text(encoding="utf-8")
+                if "<html" not in html_text.lower():
+                    problems.append("ranking HTML report does not contain an <html> document")
+            except OSError as exc:
+                problems.append(f"ranking HTML report could not be read: {exc}")
 
     judge = out / "judge.json"
-    proc = _cli(
-        [
-            "judge",
-            "--runs",
-            first_rep,
-            second_rep,
-            "--judge-provider",
-            provider,
-            "--judge-model",
-            model_b or model,
-            "--experiments-dir",
-            str(exp),
-            "--limit",
-            "3",
-            "--format",
-            "json",
-            "--output",
-            str(judge),
-        ],
-        check=False,
-    )
+    judge_args = [
+        "judge",
+        "--runs",
+        first_rep,
+        second_rep,
+        "--judge-provider",
+        provider,
+        "--judge-model",
+        model_b or model,
+        "--experiments-dir",
+        str(exp),
+        "--cache-dir",
+        str(out / "cache"),
+        "--limit",
+        "3",
+        "--format",
+        "json",
+        "--output",
+        str(judge),
+    ]
+    if endpoint:
+        judge_args += ["--judge-endpoint", endpoint]
+    proc = _cli(judge_args, check=False)
     if proc.returncode != 0 or not judge.exists():
         problems.append("judge report was not written")
     else:
@@ -217,8 +226,6 @@ def run_checks(provider: str, model: str, model_b: str | None, endpoint: str | N
                 problems.append("judge report has an unexpected analysis type")
         except (OSError, json.JSONDecodeError) as exc:
             problems.append(f"judge report is not valid JSON: {exc}")
-
-    _serve_dashboard(exp, out, first_rep, problems)
 
     report = out / "comparison.json"
     proc = _cli(
@@ -249,6 +256,8 @@ def run_checks(provider: str, model: str, model_b: str | None, endpoint: str | N
     )
     if proc.returncode != 0:
         problems.append(f"runs verify exited with {proc.returncode}")
+
+    _serve_dashboard(exp, out, first_rep, problems)
     return problems
 
 
