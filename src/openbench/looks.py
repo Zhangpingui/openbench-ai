@@ -69,15 +69,20 @@ class LookTest:
     order_seed: int
     #: Earlier tests with looks in which the same two models were asked some of these tasks.
     earlier_tests: int = 0
+    #: Usual comparisons in which they were, before this test was planned (:mod:`openbench.look_history`).
+    earlier_comparisons: int = 0
+    #: How many tasks of this test that was.
+    known_tasks: int = 0
 
     @classmethod
     def draw(
-        cls, test_id: str, plan: LookPlan, metric: str, tasks: Sequence[str], *, seed: int, earlier_tests: int = 0
+        cls, test_id: str, plan: LookPlan, metric: str, tasks: Sequence[str], *, seed: int, earlier_tests: int = 0,
+        earlier_comparisons: int = 0, known_tasks: int = 0,
     ) -> LookTest:
         """Fix the order of ``tasks``. The same seed gives the same order on every computer."""
         order = sorted(tasks)
         random.Random(seed).shuffle(order)
-        return cls(test_id, plan, metric, tuple(order), seed, earlier_tests)
+        return cls(test_id, plan, metric, tuple(order), seed, earlier_tests, earlier_comparisons, known_tasks)
 
     def tasks_at(self, look: int) -> tuple[str, ...]:
         """The tasks that both models have been asked by this look (1, 2, ...)."""
@@ -90,7 +95,8 @@ class LookTest:
             "schema_version": SCHEMA_VERSION, "test_id": self.test_id, "model": model,
             "tasks": plan.tasks, "looks": plan.looks, "points": list(plan.points), "gap": plan.gap, "alpha": plan.alpha,
             "metric": self.metric, "order_seed": self.order_seed, "order": list(self.order),
-            "earlier_tests": self.earlier_tests,
+            "earlier_tests": self.earlier_tests, "earlier_comparisons": self.earlier_comparisons,
+            "known_tasks": self.known_tasks,
         }
 
     @classmethod
@@ -101,6 +107,7 @@ class LookTest:
             test = cls(
                 str(data["test_id"]), plan, str(data["metric"]), tuple(map(str, data["order"])),
                 int(data["order_seed"]), int(data.get("earlier_tests") or 0),
+                int(data.get("earlier_comparisons") or 0), int(data.get("known_tasks") or 0),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ConfigurationError(f"The plan of a test with early looks can't be read ({exc})") from exc
@@ -461,8 +468,10 @@ def decide_looks(
     finished = view is not None and view.outcome != CONTINUE
     could = view.gaps_could_settle if view else False
     warnings = [dict(w) for w in details.warnings] + _warnings(rows, found.arms, set(counted), n, [], False, plan.alpha)
-    if test.earlier_tests:
-        warnings.append({"code": "tested_before", "message": tested_before(test.earlier_tests)})
+    if test.earlier_tests or test.earlier_comparisons:
+        warnings.append({"code": "tested_before", "message": tested_before(
+            plan.tasks, test.known_tasks, test.earlier_tests, test.earlier_comparisons,
+        )})
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "analysis": "verdict",
@@ -497,6 +506,8 @@ def decide_looks(
             "stopped_early": finished and asked < plan.tasks,
             "next_look_after": None if finished else plan.points[found.looks_reached],
             "earlier_tests": test.earlier_tests,
+            "earlier_comparisons": test.earlier_comparisons,
+            "known_tasks": test.known_tasks,
             "other_judge": found.other_judge,
             "steps": [dict(step) for step in view.steps] if view else [],
         },
@@ -511,10 +522,17 @@ def decide_looks(
 # ---------------------------------------------------------------------------
 
 
-def tested_before(times: int) -> str:
+def tested_before(planned: int, known: int, tests: int, comparisons: int) -> str:
+    """What the two models had answered before, and what that means for the result. ``known`` counts tasks."""
+    where = " and ".join([
+        *([f"{_count(tests, 'test')} with early looks"] if tests else []),
+        *([_count(comparisons, "usual comparison")] if comparisons else []),
+    ])
+    amount = "all" if known == planned else known or "some"
     return (
-        f"These two models were already asked some of these tasks in {_count(times, 'test')} with early looks. Every new test gives "
-        "luck another chance, so its result says less than that of a first test."
+        f"These two models were already asked {amount} of these {planned} tasks in {where}. If you chose the models or "
+        "the tasks by those answers, or test again to get another result, this result says less than that of a first test."
+        + ("" if known == planned else " A task that is shared by accident does no harm.")
     )
 
 
@@ -542,12 +560,14 @@ def describe_looks(payload: Mapping[str, Any]) -> list[str]:
         # "Slightly ahead" rests on the usual p-value, which isn't valid here.
         plain = {**payload, "pairs": []}
         sentences = _describe_better(plain) if payload["outcome"] == BETTER else _describe_tied(plain)
-        if looks["earlier_tests"]:
+        if looks["earlier_tests"] or looks.get("earlier_comparisons"):
             # The error rate is that of one test, so nothing is said to be beyond luck here.
             sentences = [text for text in sentences if text != MORE_THAN_LUCK]
             if payload["outcome"] == BETTER:
                 sentences.insert(1, "In a first test, that would be more than luck would explain.")
-            sentences.append(tested_before(looks["earlier_tests"]))
+            sentences.append(tested_before(
+                looks["planned_tasks"], looks.get("known_tasks") or 0, looks["earlier_tests"], looks.get("earlier_comparisons") or 0,
+            ))
         if looks["stopped_early"]:
             left = looks["tasks_not_asked"]
             sentences.append(
@@ -615,11 +635,13 @@ def look_lines(payload: Mapping[str, Any]) -> tuple[list[str], list[list[Any]], 
         ]
         for step in looks["steps"]
     ]
+    known = looks["earlier_tests"] or looks.get("earlier_comparisons")
+    together = "In a first test, all looks" if known else "All looks"
     headers = ["Look", "Tasks so far", f"Only {a} solved", f"Only {b} solved", "Without a result", "Lead needed", "Result"]
     return headers, rows, [
         f"Planned before the first request: {looks['planned_looks']} looks, after {_listed(looks['points'])} tasks, in a random "
         f"order. The gap was set to {100 * payload['gap']:g} percentage points.",
-        f"All looks together share one error rate of {payload['alpha']:g}, for a wrong \"better\" and for a wrong \"tied\" "
+        f"{together} together share one error rate of {payload['alpha']:g}, for a wrong \"better\" and for a wrong \"tied\" "
         "each. So a look asks for a larger lead than a test that looks only once. The lead is the difference between the "
         "two \"only\" columns. There are no p-values here, because the usual ones are for a single look.",
         *(["A result has to hold however the tasks without a result come out."] if any(s["open_tasks"] for s in looks["steps"]) else []),
