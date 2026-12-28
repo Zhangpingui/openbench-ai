@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +18,8 @@ from openbench.evaluator import ResponseItem
 from openbench.exceptions import OpenBenchError
 from openbench.filelock import FileLock
 from openbench.filewrite import is_link, write_text
-from openbench.security import hidden_setting_names, redact_sensitive_data
+from openbench.lineage import asked_settings
+from openbench.security import hidden_setting_names, redact_sensitive_data, sanitize_error_message
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,10 @@ class CacheRecord:
     repetition_index: int | None = None
     #: v0.6.0: ``"locally_estimated"`` when ``token_usage`` is an estimate, else ``None``.
     token_source: str | None = None
+    #: v0.6.0: settings that weren't sent, because the model doesn't take them.
+    left_out: tuple[str, ...] = ()
+    #: v0.6.0: the answer reached the limit of output tokens.
+    cut_off: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -65,6 +72,10 @@ class CacheRecord:
         # v0.6.0: written only for estimated token counts; other entries are unchanged.
         if self.token_source is not None:
             payload["token_source"] = self.token_source
+        if self.left_out:
+            payload["left_out"] = list(self.left_out)
+        if self.cut_off:
+            payload["cut_off"] = True
         return payload
 
 
@@ -152,6 +163,8 @@ class ResponseCache:
         self.hits = 0
         self.misses = 0
         self._noted: set[tuple[str, str]] = set()
+        #: v0.6.0: whether an answer couldn't be written to the cache, for example because the disk is full.
+        self.not_stored = False
         self._index_path = self.cache_dir / "cache_entries.jsonl"
         self._memory_map: dict[str, CacheRecord] | None = None
         # Serialises loads, lookups and appends when the execution engine runs concurrently.
@@ -177,7 +190,8 @@ class ResponseCache:
         runs and ``None`` (v0.3.1 key) otherwise.
         """
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        safe_gen_cfg = redact_sensitive_data(generation_config or {})
+        # By what was wanted: a setting that the model doesn't take is only known after asking (v0.6.0).
+        safe_gen_cfg = redact_sensitive_data(asked_settings(generation_config or {}))
         gen_canonical = json.dumps(safe_gen_cfg, sort_keys=True, ensure_ascii=False)
         gen_hash = hashlib.sha256(gen_canonical.encode("utf-8")).hexdigest()
 
@@ -214,6 +228,19 @@ class ResponseCache:
             print(
                 f"Note: the cache isn't used for {provider_name}/{model_name}, because {', '.join(names)} may "
                 "hold a secret, and settings that differ only in a secret can't be told apart.",
+                file=sys.stderr,
+            )
+
+    def note_not_stored(self, error: Exception, *, stopped: bool = False) -> None:
+        """Say once on standard error that new answers can't be written to the cache (v0.6.0)."""
+        if not self.not_stored:
+            self.not_stored = True
+            then = (
+                "No more are asked for now, because they couldn't be kept either." if stopped else
+                "They still count in this run, but the same command would ask and pay for them again."
+            )
+            print(
+                f"Warning: new answers can't be kept in the cache ({sanitize_error_message(str(error))}). {then}",
                 file=sys.stderr,
             )
 
@@ -274,6 +301,8 @@ class ResponseCache:
             repeat_group_id=data.get("repeat_group_id"),
             repetition_index=data.get("repetition_index"),
             token_source=data.get("token_source"),
+            left_out=tuple(str(name) for name in data.get("left_out") or ()),
+            cut_off=data.get("cut_off") is True,
         )
 
     def get(
@@ -361,6 +390,8 @@ class ResponseCache:
             repeat_group_id=repetition_context[0] if repetition_context else None,
             repetition_index=repetition_context[1] if repetition_context else None,
             token_source=response_item.token_source,
+            left_out=tuple((generation_config or {}).get("left_out") or ()),
+            cut_off=response_item.cut_off,
         )
         if not self.enabled or self.uncacheable_settings(generation_config):
             return rec
@@ -370,9 +401,18 @@ class ResponseCache:
             store[key] = rec
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             line = json.dumps(rec.to_dict(), ensure_ascii=False) + "\n"
-            with self._file_lock, self._index_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
+            with self._file_lock:
+                before = self._index_path.stat().st_size if self._index_path.exists() else None
+                try:
+                    with self._index_path.open("a", encoding="utf-8") as fh:
+                        fh.write(line)
+                        fh.flush()
+                except OSError:
+                    # A full disk can leave half a line behind, and then nothing in the file could be read.
+                    if before is not None or self._index_path.is_file():
+                        with suppress(OSError):
+                            os.truncate(self._index_path, before or 0)
+                    raise
         return rec
 
     def clear(self) -> int:

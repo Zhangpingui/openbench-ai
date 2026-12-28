@@ -80,7 +80,7 @@ def register(subparsers: Any) -> None:
         help="v0.6.0: How often each model gets each task (default: 1). More tasks teach more than more repetitions.")
     add("--temperature", type=float, default=None, help="v0.6.0: Generation temperature for every model (default: 0).")
     add("--max-tokens", type=_positive_int, default=None,
-        help="v0.6.0: Longest reply of every model, in tokens (default: 256). Longer replies are cut off.")
+        help="v0.6.0: Longest reply of every model, in tokens (default: 2048). Longer replies are cut off.")
     add("--system-prompt-file", default=None, metavar="FILE",
         help="v0.6.0: UTF-8 file with a system prompt for every model (openai_compatible, anthropic and gemini only).")
     add("--endpoint", default=None, metavar="URL",
@@ -149,6 +149,7 @@ def _variants(values: list[list[str]] | None) -> list[tuple[str | None, dict[str
 def _models(args: argparse.Namespace) -> list[PickModel]:
     """Make the provider of every model. Nothing is sent."""
     from openbench.adapters import PROVIDER_REGISTRY, GenerationConfig
+    from openbench.adapters.base import ROOM_TO_THINK
     from openbench.cli import (
         _SYSTEM_PROMPT_PROVIDERS,
         _instantiate_provider_from_args_or_profile,
@@ -218,7 +219,7 @@ def _models(args: argparse.Namespace) -> list[PickModel]:
             temperature = settings.get("temperature", args.temperature)
             generation = GenerationConfig(
                 temperature=defaults.temperature if temperature is None else temperature,
-                max_tokens=settings.get("max-tokens") or args.max_tokens or defaults.max_tokens,
+                max_tokens=settings.get("max-tokens") or args.max_tokens or ROOM_TO_THINK,
                 reasoning_effort=settings.get("reasoning-effort"),
             )
             own = dict(account)
@@ -269,11 +270,11 @@ def _plan(args: argparse.Namespace, manager: ExperimentManager, cache: ResponseC
     dataset = DatasetLoader.load(args.tasks)
     metric, names = choose_metric(dataset, args.metric)
     evaluation = EvaluationConfig(metric_names=names)
-    judge_given = [args.judge_model, args.judge_endpoint, args.judge_api_key_env, args.pass_mark]
+    judge_given = [args.judge_model, args.judge_endpoint, args.judge_api_key_env, args.pass_mark, args.judge_max_tokens]
     if judge_metrics(names):
         evaluation = with_judge(
             evaluation, model=args.judge_model, endpoint=args.judge_endpoint, api_key_env=_judge_key_variable(args),
-            pass_mark=args.pass_mark, pricing_file=args.pricing_file,
+            pass_mark=args.pass_mark, max_tokens=args.judge_max_tokens, pricing_file=args.pricing_file,
         )
         evaluation = with_judge_pace(evaluation, pace_with_the_models(_timeout(args)))
         if not judge_options(evaluation, names[0]).get("model"):
@@ -374,12 +375,13 @@ def missing_marks_command(
 
 
 def _summary(
-    args: argparse.Namespace, plan: PickPlan, result: PickResult, manager: ExperimentManager | None = None
+    args: argparse.Namespace, plan: PickPlan, result: PickResult, manager: ExperimentManager | None = None,
+    not_stored: bool = False,
 ) -> list[str]:
     """What is worth knowing beside the verdict itself."""
     from openbench.cache import ResponseCache
     from openbench.commands._missing_marks import other_marks_lines
-    from openbench.missing_marks import asking_again_can_help, what_to_fill_in
+    from openbench.missing_marks import asking_again_can_help, only_out_of_room, what_to_fill_in
     from openbench.shell import command_line
 
     lines = list(result.problems)
@@ -402,7 +404,16 @@ def _summary(
             lines.append(f"  {_verdict_command(args, plan, result, result.compared)}{page}")
         return lines
     if not result.is_complete and not args.fresh:
+        out_of_room = [
+            run.label for run in unfinished
+            if manager is not None and run.identifier is not None and only_out_of_room(manager, run.identifier)
+        ]
         again = (
+            f"{' and '.join(out_of_room)} used up the limit of output tokens before some answers began. The same command would only "
+            "pay for that again. Use a higher --max-tokens: every model is then asked again, with the same limit for all."
+            if out_of_room and len(out_of_room) == len(unfinished) else
+            "The same command asks again for what is missing and for the answers that couldn't be kept in the cache."
+            if not_stored and plan.repetitions == 1 else
             "Answers are kept in the cache, so the same command asks only for those that are missing."
             if plan.repetitions == 1 else "The same command asks only the models that aren't complete."
         )
@@ -557,7 +568,7 @@ def handle(args: argparse.Namespace) -> int:
         for line in _how_to_go_on(args, plan, result):
             _tell(line)
         return EXIT_CODE
-    for line in _summary(args, plan, result, manager):
+    for line in _summary(args, plan, result, manager, cache.not_stored):
         _tell(line)
     if result.report is not None:
         if args.output or args.format:

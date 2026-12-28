@@ -51,8 +51,8 @@ openbench pick --tasks my_tasks/ --models ollama=llama3.2:3b openai_compatible=M
 
 Every model gets the same tasks, the same settings and the same scoring. Two settings to know:
 
-- A reply is cut off after `--max-tokens`, which is 256 unless you change it. Raise it for long
-  answers, and for models that reason before they answer.
+- A reply is cut off after `--max-tokens`, which is 2,048 unless you change it. Thinking counts,
+  so raise it for long answers and for models that think a lot. `pick` says how many answers reached the limit.
 - Each task is asked once. `--repetitions 3` asks three times, but the same money spent on more
   tasks usually teaches you more.
 
@@ -86,7 +86,7 @@ numbers, `--metric number_match` compares them by value. Any metric that says so
 can be named with `--metric`.
 
 Tasks with a checklist need a judge. Name one with `--judge-model`, best a model that isn't one of
-those you compare. `--judge-endpoint`, `--judge-api-key-env` and `--pass-mark` work as they do in
+those you compare. `--judge-endpoint`, `--judge-api-key-env`, `--judge-max-tokens` and `--pass-mark` work as they do in
 [`openbench run`](checklists.md#let-a-judge-model-mark-the-points). A judge makes mistakes too, so
 [check it against people](checking_the_judge.md) before you rely on the result.
 
@@ -95,7 +95,8 @@ way of scoring.
 
 ## See the plan first
 
-`--dry-run` shows the plan and stops. Nothing is sent, and no file is written:
+`--dry-run` shows the plan and stops. Nothing is sent, and no file is written. This one is for replies of up to
+256 tokens (`--max-tokens 256`). With the usual 2,048, the highest cost is several times as much:
 
 ```text
 Plan: 2 models on 20 tasks
@@ -242,7 +243,8 @@ the same report again without asking a model.
 ## Add a model later
 
 When a new model comes out, add it to `--models` and run the command again. Only the new model is
-asked. The plan shows what is used again, from which day it is and what it cost then:
+asked. The plan shows what is used again, from which day it is and what it cost then (here again with
+`--max-tokens 256`):
 
 ```text
   openai_compatible/model-a   nothing to ask  20 stored answers from 21 December 2026, paid then: 0.0018 USD

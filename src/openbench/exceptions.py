@@ -11,6 +11,8 @@ class OpenBenchError(Exception):
     #: True when a provider turned a request down, or it never arrived, so that no answer was
     #: written and nothing can be billed for it (v0.6.0). Read by the cost limit.
     request_refused: bool = False
+    #: v0.6.0: the settings, such as ``temperature``, that the provider says the model doesn't take.
+    refused_settings: tuple[str, ...] = ()
     #: True when a provider didn't accept the API key (HTTP 401), so no other request with this
     #: key can work either (v0.6.0).
     key_refused: bool = False
@@ -99,6 +101,19 @@ class IncompatibleComparisonError(ConfigurationError):
 
 class BaselineSelectionError(ConfigurationError):
     """Raised when ``--baseline`` does not match exactly one compared arm (v0.6.0)."""
+
+
+class NoRoomForAnswerError(ConfigurationError):
+    """A model used up its output tokens, usually by thinking, before it wrote any answer (v0.6.0)."""
+
+    #: How the message begins, to know such a request again in a stored run.
+    START = "The model used all "
+
+    def __init__(self, max_tokens: int) -> None:
+        super().__init__(
+            f"{self.START}{max_tokens} output tokens before it wrote an answer, probably for thinking. Give it more "
+            "with --max-tokens, or a judge with --judge-max-tokens"
+        )
 
 
 class ProviderRateLimitError(OpenBenchError):

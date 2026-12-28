@@ -372,8 +372,9 @@ def test_trying_a_part_first_is_no_second_comparison(monkeypatch):
 def test_one_model_alone_shows_nothing_about_who_leads():
     assert _usual(models=("strong", "half")) == 0
     assert _before() == (0, 0)
-    assert main(["run", "--dataset", "tasks.jsonl", "--provider", "fake", "--model", "weak", "--metrics", "accuracy"]) == 0
-    assert _before(more=["--max-tokens", "256"]) == (0, 1), "run and pick make the same kind of run"
+    assert main(["run", "--dataset", "tasks.jsonl", "--provider", "fake", "--model", "weak", "--metrics", "accuracy",
+                 "--max-tokens", "2048"]) == 0
+    assert _before() == (0, 1), "run and pick make the same kind of run"
 
 
 def test_other_settings_are_other_models_but_another_name_is_not():
@@ -679,7 +680,7 @@ t._pick("--yes", models=("strong", "twin"))
     # Its last answers are only in the test's own folder. They can be read there, so all tasks of the test count.
     assert _pick("--dry-run", "--fresh", models=("strong", "twin")) == 0
     assert f"asked all of these {TASKS} tasks in 1 test with early looks" in capsys.readouterr().out
-    assert _pick("--yes", "--go-on", "--max-cost", "100", models=("strong", "twin")) == 0
+    assert _pick("--yes", "--go-on", "--max-cost", "400", models=("strong", "twin")) == 0
     shown = capsys.readouterr()
     assert "isn't counted in the cost limit" in shown.err and "look 2 of 3 settled it" in shown.out
     # The request that was on its way has no answer, so it is the only one that is sent again.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import random
 import threading
 import time
@@ -15,7 +16,7 @@ from openbench.adapters.base import BaseModelAdapter
 from openbench.cache import CacheRecord, ResponseCache
 from openbench.dataset import Dataset, DatasetRecord
 from openbench.evaluator import ModelResponseSet, ResponseItem
-from openbench.exceptions import ConfigurationError, ProviderRateLimitError
+from openbench.exceptions import ConfigurationError, OpenBenchError, ProviderRateLimitError
 from openbench.interrupt import active_event, leave_open_requests
 from openbench.performance import (
     PerformanceMonitor,
@@ -27,6 +28,9 @@ from openbench.performance import (
 )
 from openbench.security import redact_prompt_if_private, sanitize_error_message
 from openbench.spend_guard import Reservation, SpendGuard, SpendLimitError
+
+#: The errors of a disk that takes no more. Whatever is asked after that would be lost, too.
+_DISK_FULL = {errno.ENOSPC, errno.EDQUOT}
 
 
 @dataclass(frozen=True)
@@ -246,7 +250,7 @@ class ExecutionEngine:
             )
 
     def _from_cache(self, dataset: Dataset, record: DatasetRecord) -> CacheRecord | None:
-        return self.cache.get(
+        cached = self.cache.get(
             provider_name=self.provider.provider_name,
             model_name=self.provider.model_name,
             model_version=self.provider.model_version,
@@ -257,6 +261,23 @@ class ExecutionEngine:
             generation_config=self.provider.inference_config,
             repetition_context=self.repetition_context,
         )
+        left_out = getattr(getattr(self.provider, "generation_config", None), "left_out", ())
+        if cached is not None and not set(left_out) <= set(cached.left_out):
+            return None  # given with a setting that the model no longer takes
+        return cached
+
+    def _settle_settings(self, dataset: Dataset) -> None:
+        """Ask in the way in which the cached answers of this dataset were asked, so a run never mixes two."""
+        if not self.cache.enabled or not getattr(self.provider, "can_leave_out", ()):
+            return
+        hits, misses = self.cache.hits, self.cache.misses
+        found = [cached for record in dataset.records if (cached := self._from_cache(dataset, record)) is not None]
+        self.cache.hits, self.cache.misses = hits, misses
+        left_out = {name for cached in found for name in cached.left_out}
+        if left_out:
+            self.provider.leave_out(sorted(left_out))
+        elif found:
+            self.provider.keep_settings()
 
     def cached_answers(self, dataset: Dataset) -> dict[str, str]:
         """The answers that :meth:`execute_dataset` would take from the cache, by record ID (v0.6.0).
@@ -337,9 +358,12 @@ class ExecutionEngine:
                 self.provider.provider_name, self.provider.model_name, self.provider.inference_config
             )
 
+        self._settle_settings(dataset)
         guard = self.spend_guard
         #: v0.6.0: the error of the first request whose API key wasn't accepted. No more are sent.
         key_error: list[BaseException] = []
+        #: v0.6.0: set when an answer couldn't be cached because the disk is full. No more are sent.
+        disk_full: list[BaseException] = []
         gave_up: list[str] = []
         # With only a few requests, giving up would save next to nothing.
         may_give_up = (
@@ -394,6 +418,7 @@ class ExecutionEngine:
                         latency_ms=0.0,
                         token_usage=cached_rec.token_usage,
                         token_source=cached_rec.token_source,
+                        cut_off=cached_rec.cut_off,
                     )
                     tok_src = token_source_of(cached_rec.token_usage, cached_rec.token_source)
                     p_tok = cached_rec.token_usage.get("prompt_tokens") if cached_rec.token_usage else None
@@ -436,8 +461,8 @@ class ExecutionEngine:
                 for attempt in range(1, max_attempts + 1):
                     if _cancelled() or gave_up:
                         break
-                    if key_error:
-                        last_error = key_error[0]
+                    if key_error or disk_full:
+                        last_error = (key_error or disk_full)[0]
                         break
                     ticket: Reservation | None = None
                     if guard is not None:
@@ -454,7 +479,10 @@ class ExecutionEngine:
                     sent = attempt
                     call_start = time.perf_counter()
                     try:
-                        resp_item = self.provider.generate_one(record)
+                        if getattr(self.provider, "can_leave_out", ()):
+                            resp_item = self.provider.ask(record, limiter.acquire if limiter is not None else None)
+                        else:
+                            resp_item = self.provider.generate_one(record)
                         if ticket is not None:
                             ticket.answered(resp_item.token_usage)
                         measured_ms = (time.perf_counter() - call_start) * 1000.0
@@ -495,23 +523,32 @@ class ExecutionEngine:
                             latency_ms=latency_val,
                             token_usage=tok_usage,
                             token_source="locally_estimated" if tok_source == "locally_estimated" else None,
+                            cut_off=resp_item.cut_off,
                         )
 
                         # Store in cache
                         usable = self.is_usable is None or self.is_usable(record.id, final_item.response)
                         if usable:
-                            self.cache.put(
-                                provider_name=self.provider.provider_name,
-                                model_name=self.provider.model_name,
-                                model_version=self.provider.model_version,
-                                dataset_name=dataset.name,
-                                dataset_version=dataset.version,
-                                record_id=record.id,
-                                prompt=record.prompt,
-                                response_item=final_item,
-                                generation_config=self.provider.inference_config,
-                                repetition_context=self.repetition_context,
-                            )
+                            try:
+                                self.cache.put(
+                                    provider_name=self.provider.provider_name,
+                                    model_name=self.provider.model_name,
+                                    model_version=self.provider.model_version,
+                                    dataset_name=dataset.name,
+                                    dataset_version=dataset.version,
+                                    record_id=record.id,
+                                    prompt=record.prompt,
+                                    response_item=final_item,
+                                    generation_config=self.provider.inference_config,
+                                    repetition_context=self.repetition_context,
+                                )
+                            except (OSError, OpenBenchError) as exc:
+                                # The answer came and is paid for, so it counts and isn't asked for again.
+                                if getattr(exc, "errno", None) in _DISK_FULL:
+                                    disk_full.append(OpenBenchError(
+                                        "Not asked, because the disk is full and the answer couldn't be kept"
+                                    ))
+                                self.cache.note_not_stored(exc, stopped=bool(disk_full))
                         _count_for_giving_up(None if usable else "unusable")
 
                         telem = RequestTelemetry(
@@ -572,12 +609,12 @@ class ExecutionEngine:
                             if delay > 0:
                                 self._sleep(delay)
 
-                if not sent and not key_error and (guard is not None or gave_up or _cancelled()):
+                if not sent and not key_error and not disk_full and (guard is not None or gave_up or _cancelled()):
                     return None
                 _count_for_giving_up("failed")
                 clean_err_msg = sanitize_error_message(str(last_error)) if last_error else "Unknown error"
                 attempts = max_attempts if last_error_type != "validation_error" else 1
-                if guard is not None or key_error or gave_up or _cancelled():
+                if guard is not None or key_error or disk_full or gave_up or _cancelled():
                     attempts = sent
                 telem = RequestTelemetry(
                     record_id=record.id,
@@ -655,6 +692,8 @@ class ExecutionEngine:
                     raise
                 was_cancelled, wait = True, False
                 leave_open_requests()
+                if guard is not None:
+                    guard.count_open_requests()  # they may still be billed
                 for fut, rec in future_to_rec.items():
                     if rec.id not in telemetry_by_id and fut.done() and not fut.cancelled():
                         _keep(rec, fut.result())
