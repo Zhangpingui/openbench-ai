@@ -48,6 +48,7 @@ class LocalCallableAdapter(BaseModelAdapter):
         self.measure_latency = measure_latency
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         start = time.perf_counter()
         raw_out = self._generate_fn(record.prompt)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
@@ -100,5 +101,6 @@ class DeterministicLookupAdapter(BaseModelAdapter):
         self.default_response = default_response
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         text = self.lookup_by_id.get(record.id, self.default_response)
         return ResponseItem(id=record.id, response=text)

@@ -6,13 +6,14 @@ import inspect
 import sys
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from openbench.conversation import ConversationError
 from openbench.dataset import Dataset, DatasetRecord
 from openbench.evaluator import ModelResponseSet, ResponseItem
-from openbench.exceptions import ConfigurationError, OpenBenchError
+from openbench.exceptions import ConfigurationError, DatasetValidationError, OpenBenchError
 from openbench.security import redact_request_options, redact_sensitive_data
 from openbench.terminal import is_one_line
 
@@ -118,6 +119,9 @@ class BaseModelAdapter(ABC):
     #: True only for adapters that send ``GenerationConfig.reasoning_effort`` (v0.6.0). Any other
     #: adapter refuses it, so a setting is never dropped without a word.
     supports_reasoning_effort: bool = False
+    #: True only for adapters that send ``metadata.conversation`` messages (v0.7.0). Any other
+    #: adapter refuses multi-turn tasks before sending any request.
+    supports_conversation: bool = False
     #: The option that gives this server's address, for messages (v0.6.0). A judge has one of its own.
     endpoint_option: str = "--endpoint"
     #: Settings that :meth:`ask` may leave out when the model refuses OpenBench's own value for them (v0.6.0).
@@ -168,6 +172,33 @@ class BaseModelAdapter(ABC):
                 file=sys.stderr,
             )
 
+    def _configured_system_prompt(self) -> str | None:
+        raw = getattr(self, "system_prompt", None)
+        if isinstance(raw, str) and raw.strip():
+            return raw
+        inf = self.inference_config.get("system_prompt")
+        if isinstance(inf, str) and inf.strip():
+            return inf
+        return None
+
+    def check_record(self, record: DatasetRecord) -> None:
+        """Refuse a multi-turn task that this adapter or configuration cannot execute (v0.7.0)."""
+        check_conversation_records(
+            self.provider_name,
+            (record,),
+            supports_conversation=self.supports_conversation,
+            system_prompt=self._configured_system_prompt(),
+        )
+
+    def check_dataset(self, dataset: Dataset) -> None:
+        """Validate every record in ``dataset`` before sending any provider request (v0.7.0)."""
+        check_conversation_records(
+            self.provider_name,
+            dataset.records,
+            supports_conversation=self.supports_conversation,
+            system_prompt=self._configured_system_prompt(),
+        )
+
     def ask(self, record: DatasetRecord, before_asking_again: Callable[[], object] | None = None) -> ResponseItem:
         """:meth:`generate_one`, once more without a setting that the model refuses (v0.6.0).
 
@@ -175,6 +206,7 @@ class BaseModelAdapter(ABC):
         temperature of 0 and a top-p of 1. For another value, which somebody chose, the error stands. It also
         stands if this model has answered with the setting before, because one run would mix both.
         """
+        self.check_record(record)
         if not self.can_leave_out:
             return self.generate_one(record)
         tried: set[str] = set()
@@ -243,6 +275,7 @@ class BaseModelAdapter(ABC):
 
     def generate_responses(self, dataset: Dataset) -> ModelResponseSet:
         """Run inference across all records in a Dataset and return a ModelResponseSet."""
+        self.check_dataset(dataset)
         items = [self.ask(record) for record in dataset.records]
         return ModelResponseSet(
             model_name=self.model_name,
@@ -324,6 +357,86 @@ def takes_reasoning_effort(provider_name: str) -> bool:
 def no_reasoning_effort_message(provider_name: str) -> str:
     takers = sorted({cls.provider_name for cls in PROVIDER_REGISTRY.values() if cls.supports_reasoning_effort})
     return f"provider '{provider_name}' does not take a reasoning effort. Providers that take it: {', '.join(takers)}"
+
+
+def _describe_record_ids(record_ids: Sequence[str]) -> str:
+    if not record_ids:
+        return "multi-turn task(s)"
+    if len(record_ids) == 1:
+        return f"task '{record_ids[0]}'"
+    return f"{len(record_ids)} task(s) (for example '{record_ids[0]}')"
+
+
+def conversation_system_prompt_conflict_message(provider_name: str, record_ids: Sequence[str] = ()) -> str:
+    """Message for refusing a run-level system prompt alongside a conversation system message (v0.7.0)."""
+    return (
+        f"Cannot combine a run-level system prompt (--system-prompt / system_prompt) with a 'system' message "
+        f"inside metadata.conversation on {_describe_record_ids(record_ids)} for provider '{provider_name}'. "
+        "OpenBench refuses the run rather than joining them; remove one of the two."
+    )
+
+
+def conversation_unsupported_message(provider_name: str, record_ids: Sequence[str] = ()) -> str:
+    """Message for refusing multi-turn tasks on an adapter that cannot send earlier messages (v0.7.0)."""
+    return (
+        f"Provider '{provider_name}' cannot send multi-turn conversations (metadata.conversation); "
+        f"refusing {_describe_record_ids(record_ids)} before any request is sent."
+    )
+
+
+def check_conversation_records(
+    provider_name: str,
+    records: Iterable[DatasetRecord],
+    *,
+    supports_conversation: bool,
+    system_prompt: str | None = None,
+) -> None:
+    """Check a sequence of records for multi-turn support and system-prompt conflicts before execution (v0.7.0)."""
+    has_run_system_prompt = isinstance(system_prompt, str) and bool(system_prompt.strip())
+    conversation_ids: list[str] = []
+    system_conflict_ids: list[str] = []
+    for record in records:
+        try:
+            conv = record.conversation
+        except ConversationError as exc:
+            raise DatasetValidationError(
+                f"Invalid metadata.conversation: {exc}",
+                file_path=record.source_file,
+                line_number=record.line_number,
+                record_id=record.id,
+            ) from exc
+        if conv is None:
+            continue
+        conversation_ids.append(record.id)
+        if has_run_system_prompt and conv.has_system_message:
+            system_conflict_ids.append(record.id)
+
+    if system_conflict_ids:
+        exc = ConfigurationError(conversation_system_prompt_conflict_message(provider_name, system_conflict_ids))
+        exc.request_refused = True
+        raise exc
+    if conversation_ids and not supports_conversation:
+        exc = ConfigurationError(conversation_unsupported_message(provider_name, conversation_ids))
+        exc.request_refused = True
+        raise exc
+
+
+def check_provider_dataset(provider: Any, dataset: Dataset) -> None:
+    """Run :meth:`BaseModelAdapter.check_dataset`, or fall back cleanly for duck-typed providers (v0.7.0)."""
+    checker = getattr(provider, "check_dataset", None)
+    if callable(checker):
+        checker(dataset)
+        return
+    system_prompt = getattr(provider, "system_prompt", None)
+    if not (isinstance(system_prompt, str) and system_prompt.strip()):
+        inf = getattr(provider, "inference_config", None)
+        system_prompt = inf.get("system_prompt") if isinstance(inf, dict) else None
+    check_conversation_records(
+        str(getattr(provider, "provider_name", type(provider).__name__)),
+        dataset.records,
+        supports_conversation=bool(getattr(provider, "supports_conversation", False)),
+        system_prompt=system_prompt if isinstance(system_prompt, str) else None,
+    )
 
 
 def reasoning_effort_of(provider_name: str, generation: dict[str, Any]) -> str | None:

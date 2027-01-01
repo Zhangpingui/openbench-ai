@@ -179,6 +179,7 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
 
     def build_payload(self, record: DatasetRecord) -> dict[str, Any]:
         """Return the JSON request body for ``record`` (no credentials)."""
+        self.check_record(record)
         messages: list[dict[str, str]] = []
         if self.system_prompt:
             messages.append({"role": "system", "content": self.system_prompt})
@@ -213,6 +214,7 @@ class OpenAICompatibleAdapter(BaseModelAdapter):
             return self._request("POST", "/chat/completions", self.build_payload(record))
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         payload = self.build_payload(record)
         if "seed" in payload:
             self.seed_forward_count += 1

@@ -121,5 +121,5 @@ known-first-party = ["openbench"]
 # The oldest Python the package supports, so newer-only syntax is caught.
 python_version = "3.10"
 # Grows module by module until it is src/openbench (#94, slice 1: quality.py).
-files = ["src/openbench/quality.py", "src/openbench/paired.py", "src/openbench/stats"]
+files = ["src/openbench/conversation.py", "src/openbench/quality.py", "src/openbench/paired.py", "src/openbench/stats"]
 follow_imports = "silent"

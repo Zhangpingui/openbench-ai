@@ -167,6 +167,7 @@ class AnthropicAdapter(BaseModelAdapter):
 
     def build_payload(self, record: DatasetRecord) -> dict[str, Any]:
         """Return the Anthropic Messages API JSON request body for ``record`` (no credentials)."""
+        self.check_record(record)
         cfg = self.generation_config
         payload: dict[str, Any] = {
             "model": self.model_name,
@@ -183,6 +184,7 @@ class AnthropicAdapter(BaseModelAdapter):
         return payload
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         payload = self.build_payload(record)
         start = time.perf_counter()
         raw = self._request("POST", "/messages", payload)

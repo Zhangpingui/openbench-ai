@@ -166,6 +166,7 @@ class OllamaAdapter(BaseModelAdapter):
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
         """Send a generation request to `/api/generate` and normalize the response."""
+        self.check_record(record)
         options: dict[str, Any] = {
             "temperature": self.generation_config.temperature,
             "num_predict": self.generation_config.max_tokens,
