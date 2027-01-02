@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from openbench.checklist import ChecklistError, ChecklistPoint, parse_checklist
+from openbench.conversation import ConversationError, parse_conversation
 from openbench.exceptions import DatasetValidationError
 from openbench.jsonread import read_json
 from openbench.lineage import canonical_record_sha256
@@ -418,6 +419,21 @@ class DatasetAuditor:
                     has_checklist = True
                 except ChecklistError as exc:
                     out.append(AuditFinding("DQ012", "error", f"Record '{r.record_id}' has an invalid checklist: {exc}.", record_ids=(r.record_id,), details={"point": exc.point, "problem": exc.problem}, remediation="Fix metadata.checklist; docs/checklists.md describes the format."))
+            conversation = meta.get("conversation") if isinstance(meta, dict) else None
+            if conversation is not None:
+                try:
+                    parse_conversation(conversation)
+                except ConversationError as exc:
+                    out.append(
+                        AuditFinding(
+                            "DQ012",
+                            "error",
+                            f"Record '{r.record_id}' has an invalid conversation: {exc}.",
+                            record_ids=(r.record_id,),
+                            details={"message_index": exc.message_index, "problem": exc.problem},
+                            remediation="Fix metadata.conversation (schema_version '0.1' and non-empty messages with role system/user/assistant).",
+                        )
+                    )
             if has_checklist and (ref is None or isinstance(ref, str)):
                 pass  # A task with a checklist needs no reference answer.
             elif "expected_answer" not in p or not isinstance(ref, str):

@@ -133,6 +133,7 @@ class HuggingFaceAdapter(BaseModelAdapter):
         return self._pipeline
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         pipe = self._get_pipeline()
         start = time.perf_counter()
         try:

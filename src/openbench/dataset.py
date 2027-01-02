@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from openbench.checklist import ChecklistError, ChecklistPoint, parse_checklist
+from openbench.conversation import Conversation, ConversationError, parse_conversation
 from openbench.exceptions import DatasetValidationError, EmptyDatasetError
 from openbench.fileread import read_text
 from openbench.jsonread import read_json
@@ -218,6 +219,20 @@ class DatasetRecord:
         """
         raw = self.metadata.get("checklist")
         return () if raw is None else parse_checklist(raw)
+
+    @property
+    def conversation(self) -> Conversation | None:
+        """Return the validated ``metadata.conversation``, or ``None`` for a single-turn task (v0.7.0).
+
+        Raises ``ConversationError`` for a malformed one, which a loaded dataset can't contain.
+        """
+        raw = self.metadata.get("conversation")
+        return None if raw is None else parse_conversation(raw)
+
+    @property
+    def has_conversation(self) -> bool:
+        """True when the record carries a ``metadata.conversation`` (v0.7.0)."""
+        return self.conversation is not None
 
     @property
     def language(self) -> str:
@@ -724,6 +739,17 @@ class DatasetLoader:
                     line_number=line_number,
                     record_id=record_id,
                 )
+
+        if "conversation" in metadata and metadata["conversation"] is not None:
+            try:
+                parse_conversation(metadata["conversation"])
+            except ConversationError as exc:
+                raise DatasetValidationError(
+                    f"Invalid metadata.conversation: {exc}",
+                    file_path=file_path,
+                    line_number=line_number,
+                    record_id=record_id,
+                ) from exc
 
         return DatasetRecord(
             id=record_id,

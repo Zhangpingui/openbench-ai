@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlparse
 
+from openbench.adapters.base import check_provider_dataset
 from openbench.evaluator import (
     EMPTY_COUNTS,
     EvaluationConfig,
@@ -544,6 +545,7 @@ def plan_pick(
     plans = []
     for number, model in enumerate(models):
         provider = model.provider
+        check_provider_dataset(provider, records)
         answers = len(records) * repetitions
         before = earlier[number] if earlier else None
         started = before if isinstance(before, StartedRun) else None

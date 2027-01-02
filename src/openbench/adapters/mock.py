@@ -75,6 +75,7 @@ class MockModelProvider(BaseModelAdapter):
         self.call_counts: dict[str, int] = {}
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         self.call_counts[record.id] = self.call_counts.get(record.id, 0) + 1
 
         if record.id in self.timeout_on_ids:

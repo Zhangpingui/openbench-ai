@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from openbench.adapters.base import BaseModelAdapter, check_timeout
+from openbench.adapters.base import BaseModelAdapter, check_provider_dataset, check_timeout
 from openbench.cache import CacheRecord, ResponseCache
 from openbench.dataset import Dataset, DatasetRecord
 from openbench.evaluator import SAY_WHEN_BLOCKED, ModelResponseSet, ResponseItem
@@ -260,6 +260,7 @@ class ExecutionEngine:
             prompt=record.prompt,
             generation_config=self.provider.inference_config,
             repetition_context=self.repetition_context,
+            conversation=record.conversation,
         )
         left_out = getattr(getattr(self.provider, "generation_config", None), "left_out", ())
         if cached is not None and not set(left_out) <= set(cached.left_out):
@@ -313,6 +314,7 @@ class ExecutionEngine:
         - Cooperative cancellation via `cancel_event`: no more requests are sent, and what was answered
           is returned. Inside `openbench.interrupt.finish_on_ctrl_c`, Ctrl+C does the same (v0.6.0).
         """
+        check_provider_dataset(self.provider, dataset)
         cancel_event = cancel_event or active_event()
 
         def _cancelled() -> bool:
@@ -556,6 +558,7 @@ class ExecutionEngine:
                                     response_item=final_item,
                                     generation_config=self.provider.inference_config,
                                     repetition_context=self.repetition_context,
+                                    conversation=record.conversation,
                                 )
                             except (OSError, OpenBenchError) as exc:
                                 # The answer came and is paid for, so it counts and isn't asked for again.

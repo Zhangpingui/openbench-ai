@@ -35,6 +35,7 @@ from openbench.adapters import (
 )
 from openbench.adapters.base import (
     REASONING_EFFORTS,
+    check_conversation_records,
     check_names,
     find_provider,
     format_registered_providers,
@@ -60,7 +61,7 @@ from openbench.evaluator import (
     ResponseLoader,
     right_refusals_note,
 )
-from openbench.exceptions import ConfigurationError, OpenBenchError
+from openbench.exceptions import ConfigurationError, DatasetValidationError, OpenBenchError
 from openbench.execution import ExecutionConfig, RetryPolicy
 from openbench.experiments import (
     ExperimentManager,
@@ -2898,7 +2899,17 @@ def _handle_run(args: argparse.Namespace) -> int:
     if limit is not None:
         dataset, eval_cfg = items, limited_cfg
 
-    find_provider(str(provider_name))
+    adapter_cls = find_provider(str(provider_name))
+    try:
+        check_conversation_records(
+            adapter_cls.provider_name,
+            items.records,
+            supports_conversation=adapter_cls.supports_conversation,
+            system_prompt=prov_cfg.get("system_prompt"),
+        )
+    except (ConfigurationError, DatasetValidationError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     ceiling = CostCeiling(None)
     if dry_run or exec_cfg.pricing is not None or has_judge_prices(eval_cfg):
         model_cost: dict[str, Any] | None = None

@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Multi-turn task field (`metadata.conversation`, #70 part 1):** dataset records accept an optional versioned `metadata.conversation` object (`schema_version: "0.1"` and non-empty `messages` with roles `system`, `user`, and `assistant`). Record content hashes, dataset checksums, and response cache keys include the conversation while leaving single-turn hashes and cache keys unchanged. Built-in adapters that cannot send earlier messages refuse multi-turn tasks before any request goes out, and runs that set a system prompt refuse tasks whose conversation also contains a `system` message rather than joining them.
+
 ### Changed
+- Datasets with a malformed `metadata.conversation` are now rejected on load. Version 0.6.0 ignored this field. A conversation must end with a `user` message. An optional `system` message may appear only once, at the beginning.
 - **Refused and empty answers count the same with every provider.** A refusal, a blocked prompt or a reply without text is asked once and counts as not solved. With Anthropic and Gemini it was asked up to three times and counted as missing, so a new run or verdict with such answers can come out differently. Stored runs keep their scores. A comparison says so if one model's stored answers are from when it had up to three tries and the other's aren't. An answer that ran out of tokens before its first word still counts as missing.
 - **`rank`, `analyze` and the results page count refused, empty and broken answers as not solved,** as `verdict`, `pick` and `suite` do. Before, they left those tasks out for every model, so a model that refused a lot could look better than it was. Such a comparison can come out differently now. In JSON, `refused_answers` tells new reports from older ones. `plan --pilot-runs` counts them in the same way.
 - **Every command says why an answer was refused or empty,** with a count for each: blocked by the provider's safety check, declined by the model, ended for another reason, or empty without a reason. Only what the provider reports is used. If missing answers of Anthropic or Gemini can be refusals from before this version, the comparison says so.

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from openbench.adapters.base import BaseModelAdapter
+from openbench.adapters.base import BaseModelAdapter, check_provider_dataset
 from openbench.cache import ResponseCache
 from openbench.comparison import ComparisonResult, ModelComparator
 from openbench.dataset import Dataset, DatasetLoader
@@ -321,6 +321,7 @@ class ExperimentManager:
             metric.keeps_answers = True  # they are paid for, so a judge that fails doesn't lose them
         # Before the run folder and the first request: nothing is stored or paid for if refused.
         evaluator.check_dataset(dataset)
+        check_provider_dataset(provider, active_dataset)
 
         judged_before = None
         if run_lineage.looks is not None:

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from openbench.conversation import conversation_sha256
 from openbench.evaluator import ResponseItem
 from openbench.exceptions import OpenBenchError
 from openbench.filelock import FileLock
@@ -52,6 +53,8 @@ class CacheRecord:
     #: v0.6.1: see :class:`openbench.evaluator.ResponseItem`.
     asked_once: bool = False
     blocked_reason: str | None = None
+    #: v0.7.0: SHA-256 of canonical ``metadata.conversation``, written only for multi-turn records.
+    conversation_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -87,6 +90,8 @@ class CacheRecord:
             payload["asked_once"] = True
         if self.blocked_reason:
             payload["blocked_reason"] = self.blocked_reason
+        if self.conversation_sha256 is not None:
+            payload["conversation_sha256"] = self.conversation_sha256
         return payload
 
 
@@ -194,11 +199,14 @@ class ResponseCache:
         prompt: str,
         generation_config: dict[str, Any] | None = None,
         repetition_context: tuple[str, int] | None = None,
+        conversation: Any = None,
     ) -> tuple[str, str, str]:
         """Return `(cache_key, prompt_sha256, generation_config_sha256)`.
 
         ``repetition_context`` is ``(repeat_group_id, repetition_index)`` for repeat-group
-        runs and ``None`` (v0.3.1 key) otherwise.
+        runs and ``None`` (v0.3.1 key) otherwise. When ``conversation`` is supplied (v0.7.0),
+        its canonical SHA-256 is mixed into the cache key so tasks with the same legacy prompt
+        but different earlier messages never share entries; single-turn keys stay unchanged.
         """
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         # By what was wanted: a setting that the model doesn't take is only known after asking (v0.6.0).
@@ -220,6 +228,8 @@ class ResponseCache:
             group_id, rep_index = _check_repetition_context(repetition_context)
             components["repeat_group_id"] = group_id
             components["repetition_index"] = rep_index
+        if conversation is not None:
+            components["conversation_sha256"] = conversation_sha256(conversation)
         composite = json.dumps(components, sort_keys=True, ensure_ascii=False)
         key = hashlib.sha256(composite.encode("utf-8")).hexdigest()
         return key, prompt_hash, gen_hash
@@ -317,6 +327,9 @@ class ResponseCache:
             empty_reason=str(data["empty_reason"]) if data.get("empty_reason") else None,
             asked_once=data.get("asked_once") is True,
             blocked_reason=str(data["blocked_reason"]) if data.get("blocked_reason") else None,
+            conversation_sha256=(
+                str(data["conversation_sha256"]) if data.get("conversation_sha256") is not None else None
+            ),
         )
 
     def get(
@@ -330,6 +343,7 @@ class ResponseCache:
         prompt: str,
         generation_config: dict[str, Any] | None = None,
         repetition_context: tuple[str, int] | None = None,
+        conversation: Any = None,
     ) -> CacheRecord | None:
         """Look up a cached response for the exact request parameters.
 
@@ -349,6 +363,7 @@ class ResponseCache:
             prompt=prompt,
             generation_config=generation_config,
             repetition_context=repetition_context,
+            conversation=conversation,
         )
         with self._lock:
             store = self._ensure_loaded()
@@ -370,11 +385,13 @@ class ResponseCache:
         response_item: ResponseItem,
         generation_config: dict[str, Any] | None = None,
         repetition_context: tuple[str, int] | None = None,
+        conversation: Any = None,
     ) -> CacheRecord:
         """Store a response in the cache with full configuration provenance (redacting any secrets).
 
         Nothing is stored when a possible secret was redacted from ``generation_config`` (v0.6.0).
         """
+        conv_hash = conversation_sha256(conversation) if conversation is not None else None
         key, prompt_hash, gen_hash = self.compute_cache_key(
             provider_name=provider_name,
             model_name=model_name,
@@ -385,6 +402,7 @@ class ResponseCache:
             prompt=prompt,
             generation_config=generation_config,
             repetition_context=repetition_context,
+            conversation=conversation,
         )
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         rec = CacheRecord(
@@ -409,6 +427,7 @@ class ResponseCache:
             empty_reason=response_item.empty_reason,
             asked_once=response_item.asked_once,
             blocked_reason=response_item.blocked_reason,
+            conversation_sha256=conv_hash,
         )
         if not self.enabled or self.uncacheable_settings(generation_config):
             return rec

@@ -166,6 +166,7 @@ class GeminiAdapter(BaseModelAdapter):
 
     def build_payload(self, record: DatasetRecord) -> dict[str, Any]:
         """Return the Gemini ``generateContent`` JSON request body for ``record`` (no credentials)."""
+        self.check_record(record)
         cfg = self.generation_config
         gen_config: dict[str, Any] = {
             "maxOutputTokens": cfg.max_tokens,
@@ -188,6 +189,7 @@ class GeminiAdapter(BaseModelAdapter):
         return payload
 
     def generate_one(self, record: DatasetRecord) -> ResponseItem:
+        self.check_record(record)
         payload = self.build_payload(record)
         start = time.perf_counter()
         raw = self._request("POST", self._generate_content_path(), payload)
