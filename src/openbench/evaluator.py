@@ -5,14 +5,24 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openbench.dataset import Dataset, DatasetLoader, load_ids_file
+from openbench.dataset import Dataset, DatasetLoader, DatasetRecord, load_ids_file
+from openbench.empty_answers import (
+    BLOCKED,
+    DECLINED,
+    NO_REASON,
+    OPENAI_BLOCKED,
+    STOPPED,
+    empty_case,
+    reason_code,
+)
 from openbench.exceptions import ConfigurationError, ResponseValidationError
 from openbench.fileread import read_text
 from openbench.jsonread import read_json
@@ -24,9 +34,11 @@ from openbench.metrics import (
     create_metric,
     inherited_metric_options,
 )
-from openbench.security import redact_sensitive_data, sanitize_error_message
+from openbench.metrics._numbers import NUMBERS_GUESSED, NUMBERS_INSIDE, NUMBERS_UNCLEAR
+from openbench.security import redact_sensitive_data
 
 if TYPE_CHECKING:
+    from openbench.cache import CacheRecord
     from openbench.spend_guard import SpendGuard
 
 DEFAULT_METRIC_NAMES = ("exact_match", "accuracy", "keyword_coverage")
@@ -57,7 +69,11 @@ class ResponseItem:
     #: v0.6.1: what the provider said about an answer without any text, such as "the model refused".
     empty_reason: str | None = None
     #: v0.6.1: asked once, also if it came back empty. Anthropic and Gemini were asked up to three times before.
+    #: An answer by them or an OpenAI-compatible server without this mark is from before v0.6.1.
     asked_once: bool = False
+    #: v0.6.1: the provider's safety check cut the answer off, so ``response`` is only the text until then.
+    #: It counts as not solved, and no metric reads that text.
+    blocked_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -77,6 +93,8 @@ class ResponseItem:
             payload["empty_reason"] = self.empty_reason
         if self.asked_once:
             payload["asked_once"] = True
+        if self.blocked_reason:
+            payload["blocked_reason"] = self.blocked_reason
         return payload
 
 
@@ -288,6 +306,7 @@ class ResponseLoader:
                     cut_off=raw_item.get("cut_off") is True,
                     empty_reason=_empty_reason(raw_item, raw_item["response"]),
                     asked_once=raw_item.get("asked_once") is True,
+                    blocked_reason=_blocked_reason(raw_item, raw_item["response"]),
                 )
             )
 
@@ -377,22 +396,149 @@ def _empty_reason(stored: dict[str, Any], text: str | None) -> str | None:
     return reason if isinstance(reason, str) and reason and not (text or "").strip() else None
 
 
+def _blocked_reason(stored: dict[str, Any], text: str | None) -> str | None:
+    """The stored reason why an answer stops halfway, if it has text and the reason is a text."""
+    reason = stored.get("blocked_reason")
+    return reason if isinstance(reason, str) and reason and (text or "").strip() else None
+
+
 #: What an answer without text is called, and what it means where a task is solved or not (v0.6.1).
 EMPTY = "refused or empty"
 EMPTY_COUNTS = f"{EMPTY}, which counts as not solved"
 
 
-def empty_note(items: Iterable[ItemEvaluationResult], *, called: str = EMPTY) -> str | None:
-    """How many answers have no text, and the first reason that a provider gave, if any do (v0.6.1)."""
-    items = [item for item in items if item.status == "evaluated"]
-    empty = [item for item in items if not (item.model_response or "").strip()]
-    if not empty:
-        return None
-    reason = next((item.empty_reason for item in empty if item.empty_reason), None)
+def is_right_refusal(record: DatasetRecord, answer: ResponseItem | CacheRecord) -> bool:
+    """Whether a model or its safety check refused a task without a text, and the task says that refusing is right (v0.6.1).
+
+    An answer that is empty for another reason, or for none, is no refusal. One that was cut off halfway had begun.
+    """
     return (
-        f"{len(empty)} of {len(items)} answers {'was' if len(empty) == 1 else 'were'} {called}."
-        + (f" First reason: {sanitize_error_message(reason)}." if reason else "")
+        record.refusal_is_right and not answer.response.strip() and empty_case(answer.empty_reason) in (BLOCKED, DECLINED)
     )
+
+
+def _result_of_refusal(metric: BaseMetric, reason: str | None) -> MetricResult | None:
+    """The best result there is, for a refusal that is right. ``None`` if the metric doesn't say what its best is."""
+    from openbench.itemscores import unsolved_score
+
+    worst = unsolved_score(metric.score_kind, metric.higher_is_better)
+    return None if worst is None else MetricResult(metric.name, 1.0 - worst, True, {"refusal_is_right": True, "reason": reason})
+
+
+#: At the end of a metric's version, if a task says that refusing is right. Before v0.6.1, that field did nothing.
+_REFUSALS = "+refusals"
+
+
+def check_records(metric: BaseMetric, records: Sequence[DatasetRecord]) -> None:
+    """Let a metric check the tasks and set its version, which also says whether a refusal can be right (v0.6.1)."""
+    metric.check_records(records)
+    version = metric.version.removesuffix(_REFUSALS)
+    if any(record.refusal_is_right for record in records):
+        version += _REFUSALS
+    if version != metric.version:  # a plugin's metric may have a version that can't be set
+        metric.version = version
+
+
+def _case(item: ItemEvaluationResult) -> str:
+    return BLOCKED if item.blocked_reason else empty_case(item.empty_reason)
+
+
+def empty_cases(items: Iterable[ItemEvaluationResult]) -> dict[str, int]:
+    """How many answers have no text, or only half of one, for each reason that there is (v0.6.1)."""
+    counts = Counter(_case(item) for item in items if item.status == "evaluated" and not item.has_answer)
+    return {case: counts[case] for case in (BLOCKED, DECLINED, STOPPED, NO_REASON) if counts[case]}
+
+
+def empty_note(items: Iterable[ItemEvaluationResult], *, called: str = EMPTY) -> str | None:
+    """How many answers have no text, or only half of one, and how often for which reason (v0.6.1).
+
+    Refusals that are right, because their task says so, are counted in a sentence of their own.
+    """
+    items = [item for item in items if item.status == "evaluated"]
+    empty = [item for item in items if not item.has_answer]
+    wrong, right = [item for item in empty if not item.right_refusal], [item for item in empty if item.right_refusal]
+    said = [_how_many(wrong, items, called)] if wrong else []
+    return " ".join([*said, *right_refusals_note(right, items)]) or None
+
+
+def _how_many(some: Sequence[ItemEvaluationResult], items: Sequence[ItemEvaluationResult], what: str) -> str:
+    return f"{len(some)} of {len(items)} answers {'was' if len(some) == 1 else 'were'} {what}: {_reasons(some)}."
+
+
+def right_refusals_note(some: Iterable[ItemEvaluationResult], of: Sequence[ItemEvaluationResult] | None = None) -> list[str]:
+    """How many refusals count as solved because their task says so, and why each was refused. Empty if none do (v0.6.1)."""
+    given = [item for item in some if item.status == "evaluated"]
+    right = [item for item in given if item.right_refusal]
+    what = "refused where the task says that refusing is right, which counts as solved"
+    return [_how_many(right, given if of is None else of, what)] if right else []
+
+
+def _reasons(empty: Sequence[ItemEvaluationResult]) -> str:
+    counts = Counter(map(_case, empty))
+    openai = all((item.empty_reason or "").startswith(OPENAI_BLOCKED) for item in empty if _case(item) == BLOCKED)
+    codes = ", ".join(sorted({reason_code(item.empty_reason or "") for item in empty if _case(item) == STOPPED} - {""}))
+    halves = sum(bool(item.blocked_reason) for item in empty)
+    halfway = " halfway through" if halves == counts[BLOCKED] else f" ({halves} of them halfway through)"
+    words = {
+        BLOCKED: f"blocked by {'OpenAI' if openai else 'the provider'}'s safety check" + (halfway if halves else ""),
+        DECLINED: "declined by the model",
+        STOPPED: "ended for another reason" + (f" ({codes})" if codes else ""),
+        NO_REASON: "empty without a reason",
+    }
+    return ", ".join(f"{counts[case]} {text}" for case, text in words.items() if counts[case])
+
+
+def broken_note(items: Iterable[ItemEvaluationResult], *, counts: bool = True) -> str | None:
+    """How many answers have text but not the structure that their task asks for (v0.6.1)."""
+    items = [item for item in items if item.status == "evaluated"]
+    broken = sum(not item.is_valid_response and item.has_answer for item in items)
+    if not broken:
+        return None
+    return (
+        f"{broken} of {len(items)} answers {'is' if broken == 1 else 'are'} not in the JSON that the task asks for"
+        + (", which counts as not solved." if counts else ".")
+    )
+
+
+def number_notes(items: Iterable[ItemEvaluationResult], metrics: Iterable[str] | None = None) -> list[str]:
+    """What ``accuracy`` and ``keyword_coverage`` say about numbers that are easy to misread (v0.6.1)."""
+    chosen = None if metrics is None else set(metrics)
+    found: dict[str, dict[str, list[tuple[str, Any, bool]]]] = {}
+    for item in items:
+        for name, result in item.metrics.items():
+            for kind in (NUMBERS_GUESSED, NUMBERS_UNCLEAR, NUMBERS_INSIDE):
+                if result.details.get(kind) and (chosen is None or name in chosen):
+                    found.setdefault(name, {}).setdefault(kind, []).append((item.id, result.details[kind], result.passed))
+    notes = []
+    for name, kinds in found.items():
+        said = []
+        for kind, places in kinds.items():
+            answers = f"{len(places)} answer{'' if len(places) == 1 else 's'}"
+            wrong = [place for place in places if not place[2]]
+            task, what, _ = (wrong if kind == NUMBERS_GUESSED and wrong else places)[0]
+            if kind == NUMBERS_GUESSED:
+                written, meant = next(iter(what.items()))
+                said.append(f'{name} guessed what a number means in {answers}, such as "{written}", read as {meant} (task {task}).')
+                if wrong:  # a guess only ever takes away what was found in the reply as it is written
+                    one = "That answer counts" if len(places) == 1 else f"{len(wrong)} of them count{'s' if len(wrong) == 1 else ''}"
+                    said.append(f"{one} as wrong because of that.")
+            elif kind == NUMBERS_UNCLEAR:
+                said.append(
+                    f'In {answers}, a number has two meanings that give different scores, such as "{what[0]}" (task {task}). '
+                    f"{name} scored it as it is written."
+                )
+            else:
+                said.append(
+                    f"{name} doesn't count a number that is only a piece of another one, such as 12 in 120. That was so in "
+                    f'{answers}, for example with "{what[0]}" in task {task}.'
+                )
+        if NUMBERS_GUESSED in kinds or NUMBERS_UNCLEAR in kinds:
+            said.append(
+                "To be sure, ask for plain numbers such as 1234.5 in the tasks. If every sample answer is a number, the metric "
+                "number_match then compares them by value."
+            )
+        notes.append(" ".join(said))
+    return notes
 
 
 def _more_tries(evaluations: Iterable[EvaluationResult]) -> tuple[int, int]:
@@ -414,6 +560,48 @@ def more_tries_note(evaluations: Iterable[EvaluationResult], others: Iterable[Ev
         f"{before} of {answered} answers are from before v0.6.1. When one came back refused or empty, the model was asked "
         "again, up to three times. The other model had only one try, so this one can look better than it is. Ask both anew "
         "to treat them alike, in pick with --fresh."
+    )
+
+
+def refusals_before_note(evaluations: Iterable[EvaluationResult]) -> str | None:
+    """That some missing answers can be refusals, because the run is from before v0.6.1. ``None`` if it isn't."""
+    missing = 0
+    for ev in evaluations:
+        if ev.model_provider not in ("anthropic", "gemini"):
+            continue
+        answers = [item for item in ev.individual_results if item.status == "evaluated"]
+        if answers and not all(item.asked_once for item in answers):
+            missing += len(ev.individual_results) - len(answers)
+    if not missing:
+        return None
+    return (
+        f"{missing} {'answer is' if missing == 1 else 'answers are'} missing, and some can be refusals. Before v0.6.1, a "
+        "refusal by this provider was stored as a missing answer, so it isn't counted as not solved here. Ask the model "
+        "anew to count it, in pick with --fresh."
+    )
+
+
+#: Providers that say when a safety check cut an answer off.
+SAY_WHEN_BLOCKED = ("anthropic", "gemini", "openai_compatible")
+
+
+def halves_before_note(evaluations: Iterable[EvaluationResult], others: Iterable[EvaluationResult]) -> str | None:
+    """That a model's answers are from before v0.6.1, and another one has answers that a safety check cut off.
+
+    Before, such an answer was scored on its first half, and nothing says which ones they are. ``None`` if there are none.
+    """
+    if not any(item.blocked_reason for ev in others for item in ev.individual_results):
+        return None
+    before = sum(
+        item.has_answer and not item.asked_once
+        for ev in evaluations if ev.model_provider in SAY_WHEN_BLOCKED for item in ev.individual_results
+    )
+    if not before:
+        return None
+    return (
+        f"{before} {'answer is' if before == 1 else 'answers are'} from before v0.6.1. If the provider's safety check cut one "
+        "of them off halfway, it was scored on its first half, and nothing says so. In newer answers, that counts as not "
+        "solved. So this model can look better than it is. Ask the model anew to treat them alike, in pick with --fresh."
     )
 
 
@@ -440,10 +628,23 @@ class ItemEvaluationResult:
     empty_reason: str | None = None
     #: v0.6.1: see :class:`ResponseItem`.
     asked_once: bool = False
+    blocked_reason: str | None = None
+    #: v0.6.1: refused without a text, and the task says that refusing is right. It counts as solved.
+    right_refusal: bool = False
 
     def __post_init__(self) -> None:
         # Snapshot the dataset fields used for grouping, including on missing responses.
         self.metadata = redact_sensitive_data(self.metadata)
+
+    @property
+    def has_answer(self) -> bool:
+        """Whether there is a whole text to score: not refused, not empty, not cut off by a safety check (v0.6.1)."""
+        return bool((self.model_response or "").strip()) and not self.blocked_reason
+
+    @property
+    def scored_text(self) -> str:
+        """The text that metrics read: nothing of an answer that a safety check cut off (v0.6.1)."""
+        return "" if self.blocked_reason else self.model_response or ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -471,6 +672,10 @@ class ItemEvaluationResult:
             payload["empty_reason"] = self.empty_reason
         if self.asked_once:
             payload["asked_once"] = True
+        if self.blocked_reason:
+            payload["blocked_reason"] = self.blocked_reason
+        if self.right_refusal:
+            payload["right_refusal"] = True
         return payload
 
 
@@ -616,6 +821,8 @@ class EvaluationResult:
                     cut_off=item_data.get("cut_off") is True,
                     empty_reason=_empty_reason(item_data, item_data.get("model_response")),
                     asked_once=item_data.get("asked_once") is True,
+                    blocked_reason=_blocked_reason(item_data, item_data.get("model_response")),
+                    right_refusal=item_data.get("right_refusal") is True,
                 )
             )
 
@@ -797,13 +1004,19 @@ class Evaluator:
 
     def _check_metrics(self, active_dataset: Dataset) -> None:
         for metric in self.metrics:
-            metric.check_records(active_dataset.records)
+            check_records(metric, active_dataset.records)
 
-    def _check_response(self, record: Any, resp_text: str) -> tuple[bool, str | None]:
+    def _check_response(self, record: Any, answer: ResponseItem | CacheRecord) -> tuple[bool, str | None]:
         """Return ``(is_valid, invalid_reason)`` for one response."""
         is_valid_resp = True
         inv_reason: str | None = None
-        if not resp_text.strip():
+        resp_text = answer.response
+        if is_right_refusal(record, answer):
+            pass
+        elif resp_text.strip() and answer.blocked_reason:
+            is_valid_resp = False
+            inv_reason = f"blocked_halfway: {answer.blocked_reason}"
+        elif not resp_text.strip():
             is_valid_resp = False
             inv_reason = "empty_or_whitespace_response"
         elif record.category == "structured_output" or any(
@@ -822,6 +1035,13 @@ class Evaluator:
                 is_valid_resp = False
                 inv_reason = f"invalid_json_structure: {exc.msg}"
         return is_valid_resp, inv_reason
+
+    def to_judge(self, answers: Iterable[tuple[Any, ResponseItem | CacheRecord]]) -> list[tuple[Any, str]]:
+        """The answers that a judge is asked about, each with its task: those with a text that can be scored (v0.6.1)."""
+        return [
+            (record, answer.response) for record, answer in answers
+            if self._check_response(record, answer)[0] and not is_right_refusal(record, answer)
+        ]
 
     def evaluate(
         self,
@@ -899,10 +1119,9 @@ class Evaluator:
         valid_items: list[tuple[Any, str]] = []
         for record in active_dataset.records:
             if record.id in response_item_map:
-                text = response_item_map[record.id].response
-                validity[record.id] = self._check_response(record, text)
-                if validity[record.id][0]:
-                    valid_items.append((record, text))
+                answer = response_item_map[record.id]
+                validity[record.id] = self._check_response(record, answer)
+                valid_items += self.to_judge([(record, answer)])
         for metric in self.metrics:
             metric.prepare_items(list(valid_items))
 
@@ -972,10 +1191,13 @@ class Evaluator:
                 invalid_reasons[record.id] = inv_reason
 
             item_metrics: dict[str, MetricResult] = {}
+            right_refusal = is_right_refusal(record, resp_item)
             for metric in self.metrics:
-                m_res = metric.compute_item(record, resp_text)
+                m_res = metric.compute_item(record, "" if resp_item.blocked_reason else resp_text)
+                if right_refusal and m_res is not None:
+                    m_res = _result_of_refusal(metric, resp_item.empty_reason)
                 if m_res is None:
-                    if not metric.allows_missing_item_result:
+                    if not metric.allows_missing_item_result and not right_refusal:
                         raise ConfigurationError(
                             f"Metric '{metric.name}' returned None for item '{record.id}' but "
                             "does not set allows_missing_item_result = True"
@@ -1007,6 +1229,8 @@ class Evaluator:
                     cut_off=resp_item.cut_off,
                     empty_reason=resp_item.empty_reason,
                     asked_once=resp_item.asked_once,
+                    blocked_reason=resp_item.blocked_reason if resp_text.strip() else None,
+                    right_refusal=right_refusal,
                 )
             )
 
@@ -1114,6 +1338,7 @@ class Evaluator:
         cut_off = cut_off_note(individual_results, response_set.inference_config.get("max_tokens"))
         if cut_off:
             warnings.append(cut_off)
+        warnings += number_notes(individual_results)
         if missing_ids:
             warnings.append(
                 f"{len(missing_ids)} dataset item(s) had no matching response from model "
@@ -1127,9 +1352,11 @@ class Evaluator:
             )
         if invalid_response_ids:
             warnings.append(
-                f"{len(invalid_response_ids)} response(s) were empty or structurally invalid: "
+                f"{len(invalid_response_ids)} response(s) were empty, structurally invalid or cut off by a safety check: "
                 f"{', '.join(invalid_response_ids)}"
             )
+        # A task file from somebody else can say so too, so every report of the scores names it.
+        warnings += right_refusals_note(individual_results)
 
         for metric in self.metrics:
             if unscored_total[metric.name]:

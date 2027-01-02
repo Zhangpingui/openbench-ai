@@ -34,6 +34,7 @@ from openbench.exceptions import ConfigurationError
 from openbench.itemscores import INVALID, METRIC_UNAVAILABLE, MISSING, collect_item_scores
 from openbench.jsonread import read_json
 from openbench.judge_check import FEW_TASKS
+from openbench.judging import help_without_judge
 from openbench.looks import cut_to_look, decide_looks, look_lines, look_of, stored_test
 from openbench.missing_marks import (
     NO_USE_ASKING_AGAIN,
@@ -340,7 +341,8 @@ def _commands_for_gaps(
         return []
     missing = payload["missing"]
     found = []
-    for gets, count in (("answers", "request_failed"), ("marks", "no_mark")):
+    by_judge = help_without_judge(payload.get("metric")) is None
+    for gets, count in (("answers", "request_failed"), *([("marks", "no_mark")] if by_judge else [])):
         for arm in arms:
             if missing["by_model"].get(arm.arm_id, {}).get(count):
                 if gets == "marks" and not judge_may_say_more(arm.evaluations):
@@ -350,7 +352,7 @@ def _commands_for_gaps(
                 command = resume_command(manager, arm.arm_id, marks=gets == "marks")
                 if command:
                     found.append({"arm_id": arm.arm_id, "gets": gets, "command": command})
-    if any(missing["by_model"].get(a.arm_id, {}).get("no_mark") and not judge_may_say_more(a.evaluations) for a in arms):
+    if by_judge and any(missing["by_model"].get(a.arm_id, {}).get("no_mark") and not judge_may_say_more(a.evaluations) for a in arms):
         # Two judges can be strict in different ways, so the other one marks every run of the report.
         found += [
             {"arm_id": arm.arm_id, "gets": "other_marks", "command": command_line([
@@ -496,6 +498,8 @@ def _task_by_task(
             marks: set[tuple[Any, Any]] = set()
             for evaluation in arm.evaluations[:1] if by_hand else arm.evaluations:
                 for item in evaluation.individual_results:
+                    if item.id == task and item.right_refusal:
+                        results[task][arm.arm_id]["right_refusal"] = True
                     usable = item.id == task and metric in item.metrics and item.is_valid_response
                     details = item.metrics[metric].details if usable else {}
                     found = details.get("all_points", details.get("points"))
@@ -1148,7 +1152,7 @@ def _task_blocks(p: Mapping[str, Any], names: Mapping[str, str]) -> list[Block]:
 def _point_result(point: Mapping[str, Any], arm_id: str, result: Mapping[str, Any]) -> str:
     kept, decided = point["models"][arm_id]["kept"], point["models"][arm_id]["decided"]
     if not decided:
-        return "no usable reply" if result["unusable_reply"] else "not marked"
+        return "no usable reply" if result["unusable_reply"] else "refused, which is right" if result.get("right_refusal") else "not marked"
     quote = point["models"][arm_id].get("quote")
     says = f': "{quote}"' if quote else ""
     if 0 < kept < decided:

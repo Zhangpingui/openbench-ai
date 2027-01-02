@@ -137,7 +137,7 @@ If `--max-cost` stops a run and most of the text is in such a script, the messag
 
 #### The judge is part of the ceiling
 
-When a metric uses a [judge model](llm_judge.md) that has prices, the judge's calls are counted too. This run asks for 2 repetitions of 2 items with at most 100 tokens per answer:
+When a metric uses a [judge model](llm_judge.md) that has prices, the judge's calls are counted too. This run asks for 2 repetitions of 2 items with at most 100 tokens per answer, and its judge may write 16 (`--judge-max-tokens 16`):
 
 ```text
 Judge calls (llm_judge): up to 4 (openai_compatible/judge-x)
@@ -146,7 +146,7 @@ Estimated judge cost ceiling: 0.9 USD (llm_judge: up to 4 call(s) with openai_co
 Estimated cost ceiling: 1.5 USD (model and judge; prompt tokens estimated locally; completions counted at max_tokens)
 ```
 
-The judge's prompts are counted as if every answer were as long as the run's `max_tokens` allows, and its replies at the judge's own `max_tokens`. An answer in Hindi, for example, can be more tokens for the judge than it was for the model that wrote it, when the judge is an older model. Leave some room in the limit for that. `--max-cost` checks the last line, the total. What the total can't include is said:
+The judge's prompts are counted as if every answer were as long as the run's `max_tokens` allows, and its replies at the judge's own `max_tokens`, 4,096 unless you change it. A judge that doesn't think before it answers uses a small part of that, so the real bill is then far lower. An answer in Hindi, for example, can be more tokens for the judge than it was for the model that wrote it, when the judge is an older model. Leave some room in the limit for that. `--max-cost` checks the last line, the total. What the total can't include is said:
 
 - **A judge without prices:** the line says "judge calls not included".
 - **A judge with prices in another currency:** its ceiling has a line of its own and isn't added.
@@ -194,6 +194,7 @@ Stopped by --max-cost: the next request to openai_compatible/m can cost up to 0.
 - **Answers without token counts,** or with counts of 0, also count at the most.
 - **A provider that writes more than `max_tokens`** stops the run at once, and the message says so. The most that a request can cost isn't known any more. A higher limit won't help then. Start a new run with a higher `--max-tokens`, which models that think before they answer often need, or without `--max-cost`.
 - **A stopped run** keeps its answers, is stored as `partial`, and the command ends with exit code 1.
+- **`evaluate` and `judge` ask only a judge, and have a limit of their own (v0.6.1).** See [the cost of a judge](llm_judge.md#what-the-judge-may-cost).
 - **To go on,** use `openbench runs resume` with a higher `--max-cost`. What was used before still counts, so a limit of 3 means 3 for the whole run. That includes failed tries, if the run already had a limit. Without the option, the run keeps its old limit. A run that had no limit can get one here, unless its judge has no prices in the run's currency. Then the limit is refused with exit code 2, as it would be for a new run.
 - **A first limit on a run that had none** counts the answers that are stored, and those without token counts at the most they can have cost. If that most isn't known, for example because the task is gone, the limit is refused and nothing is sent. A judge's failed tries count too. The model's failed tries from before don't, because such a run doesn't store whether they were billed.
 
@@ -240,6 +241,45 @@ Experiment Run: run_82741eeb833f (completed)
 ```
 
 The dashboard's run page shows the same `Tokens` and `Estimated cost` for the selected run, without the price source; see [HTML reports and the local dashboard](dashboard.md).
+
+### 4. Compare runs
+
+After running two models, use their run IDs to compare them side by side. Replace `RUN_A`
+and `RUN_B` with the IDs printed by your runs:
+
+```bash
+openbench runs compare RUN_A RUN_B
+```
+
+For example, these lines are from two runs of the `mock` provider on the reasoning sample,
+with invented prices of 0.5/1.5 and 0.8/2 USD per 1,000 prompt/completion tokens:
+
+```text
+- `run_5264c916b324`: Tokens: 526 total, 506 prompt, 20 completion (source: provider_reported) | Estimated cost: 0.283 USD (prices from the command line; tokens reported by the provider) | Cost/item: 0.01415 USD | Median latency: 2 ms | p95 latency: 2 ms
+- `run_ab8e7365bdf4`: Tokens: 526 total, 506 prompt, 20 completion (source: provider_reported) | Estimated cost: 0.4448 USD (prices from the command line; tokens reported by the provider) | Cost/item: 0.02224 USD | Median latency: 2 ms | p95 latency: 2 ms
+```
+
+`Cost/item` is estimated cost per scored item; median and p95 are request latencies in
+milliseconds. Missing values appear as `n/a`, or `null` in JSON. Mock timings vary between runs.
+
+For a paired statistical comparison of the same runs, use:
+
+```bash
+openbench analyze --runs RUN_A RUN_B --format markdown --metrics exact_match
+```
+
+The Arms table from those same mock runs begins:
+
+```text
+| Arm | Model | Version | Provider | Source | Repetitions | Mock | Est. cost | Median latency (ms) |
+|---|---|---|---|---|---|---|---|---|
+| run_5264c916b324 | example-a | 1.0 | mock | run | 1 | yes | 0.283 USD | 2.0 |
+| run_ab8e7365bdf4 | example-b | 1.0 | mock | run | 1 | yes | 0.4448 USD | 2.0 |
+```
+
+The Arms table's cost and latency columns are for reading only; they do not change the
+statistics. See [Compare cost and latency](reading_a_report.md#compare-cost-and-latency)
+for how to interpret them, including missing values and repeat groups.
 
 ### The estimate counts cache hits, and the provider does not
 

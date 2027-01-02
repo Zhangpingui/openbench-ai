@@ -17,9 +17,10 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
-from openbench.adapters._http import TransportFn, empty_reason, request_json
+from openbench.adapters._http import TransportFn, request_json
 from openbench.adapters.base import BaseModelAdapter, GenerationConfig, ProviderHealthStatus
 from openbench.dataset import DatasetRecord
+from openbench.empty_answers import ANSWER_BLOCKED, blocked_halfway, empty_reason
 from openbench.evaluator import ResponseItem
 from openbench.exceptions import ConfigurationError, NoRoomForAnswerError, OpenBenchError
 from openbench.security import sanitize_error_message, validate_endpoint_url
@@ -207,7 +208,8 @@ class AnthropicAdapter(BaseModelAdapter):
         why = None
         if not text.strip():
             stop = raw.get("stop_reason")
-            why = "the model refused" if stop == "refusal" else empty_reason("the answer has no text", stop)
+            # Anthropic's safety classifiers send "refusal". A model that declines does so in words.
+            why = empty_reason(ANSWER_BLOCKED if stop == "refusal" else "the answer has no text", stop)
 
         token_usage: dict[str, int] | None = None
         usage = raw.get("usage")
@@ -223,4 +225,5 @@ class AnthropicAdapter(BaseModelAdapter):
         return ResponseItem(
             id=record.id, response=text, latency_ms=round(elapsed_ms, 3), token_usage=token_usage,
             cut_off=raw.get("stop_reason") == "max_tokens", empty_reason=why, asked_once=True,
+            blocked_reason=blocked_halfway(raw.get("stop_reason")) if text.strip() else None,
         )

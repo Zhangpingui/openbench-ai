@@ -52,6 +52,7 @@ class CacheRecord:
     empty_reason: str | None = None
     #: v0.6.1: see :class:`openbench.evaluator.ResponseItem`.
     asked_once: bool = False
+    blocked_reason: str | None = None
     #: v0.7.0: SHA-256 of canonical ``metadata.conversation``, written only for multi-turn records.
     conversation_sha256: str | None = None
 
@@ -87,6 +88,8 @@ class CacheRecord:
             payload["empty_reason"] = self.empty_reason
         if self.asked_once:
             payload["asked_once"] = True
+        if self.blocked_reason:
+            payload["blocked_reason"] = self.blocked_reason
         if self.conversation_sha256 is not None:
             payload["conversation_sha256"] = self.conversation_sha256
         return payload
@@ -323,6 +326,7 @@ class ResponseCache:
             cut_off=data.get("cut_off") is True,
             empty_reason=str(data["empty_reason"]) if data.get("empty_reason") else None,
             asked_once=data.get("asked_once") is True,
+            blocked_reason=str(data["blocked_reason"]) if data.get("blocked_reason") else None,
             conversation_sha256=(
                 str(data["conversation_sha256"]) if data.get("conversation_sha256") is not None else None
             ),
@@ -422,6 +426,7 @@ class ResponseCache:
             cut_off=response_item.cut_off,
             empty_reason=response_item.empty_reason,
             asked_once=response_item.asked_once,
+            blocked_reason=response_item.blocked_reason,
             conversation_sha256=conv_hash,
         )
         if not self.enabled or self.uncacheable_settings(generation_config):
