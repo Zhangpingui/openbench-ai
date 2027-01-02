@@ -12,7 +12,7 @@ import pytest
 
 from openbench.spend import TaskCost
 from openbench.stats.rng import derive_stream
-from openbench.worth import NOT_WORTH_IT, WORTH_IT, net_benefit
+from openbench.worth import net_benefit
 
 # Fixed before simulating. The 2.5 SE cases measure power, the 3.5 SE normal cases test it.
 TESTS = 4_000
@@ -30,7 +30,7 @@ DOCS = Path(__file__).resolve().parents[2] / "docs" / "statistical_methodology.m
 USD = frozenset({"USD"})
 
 # Counts out of 4,000 comparisons for each (case, tasks, shift in population SE).
-# In order: covered, worth it, not worth it, no range.
+# In order: covered, interval above zero, interval below zero, no range.
 RECORDED = {
     ("normal", 80, 0): (3821, 89, 90, 0),
     ("normal", 80, -2.5): (3821, 0, 2728, 0),
@@ -108,8 +108,9 @@ def study(job, tests=TESTS):
         else:
             low, high = row["interval"]
             covered += low <= truth <= high
-        yes += row["decision"] == WORTH_IT
-        no += row["decision"] == NOT_WORTH_IT
+            yes += low > 0
+            no += high < 0
+        assert row["decision"] == "not_settled"
     return covered, yes, no, absent
 
 
@@ -201,10 +202,10 @@ def test_the_methodology_reports_both_directions_of_the_stress_check():
     assert f"{MORE_DRAWS[0]} of 2,000 ({MORE_DRAWS[0] / 2000:.2%})" in " ".join(lines)
 
 
-def asymmetric_errors(n, draws=DRAWS):
+def asymmetric_errors(n, draws=DRAWS, tests=2_000):
     marks = {f"t{i:03d}": 1 for i in range(n)}
     yes = no = 0
-    for seed in range(2_000):
+    for seed in range(tests):
         rng = random.Random(f"worth/asymmetric/{n}/{seed}")
         ca, cb = {}, {}
         for t in marks:
@@ -214,9 +215,17 @@ def asymmetric_errors(n, draws=DRAWS):
             ca[t] = TaskCost(x, USD, False)
             cb[t] = TaskCost(y * (30 if rng.random() < 0.02 else 1) / 1.58, USD, False)
         row = measure(marks, marks, ca, cb, seed, draws)
-        yes += row["decision"] == WORTH_IT
-        no += row["decision"] == NOT_WORTH_IT
+        assert row["decision"] == "not_settled"
+        if row["interval"] is not None:
+            low, high = row["interval"]
+            yes += low > 0
+            no += high < 0
     return yes, no
+
+
+def test_small_one_sided_tail_replay():
+    # The first 20 seeded samples already expose intervals on the wrong side of zero.
+    assert asymmetric_errors(80, tests=20) == (4, 0)
 
 
 @pytest.mark.skipif(not os.environ.get("OPENBENCH_RUN_CALIBRATION"), reason="set OPENBENCH_RUN_CALIBRATION=1")

@@ -1221,7 +1221,9 @@ never refuses a test, and the verdict stays the same.
 
 Suppose B solves 20 more of 80 tasks than A and costs $0.90 more per task. At $1 per extra
 solution the net benefit of B is `1 × 20/80 − 0.90 = −$0.65` per task. At $10 it is +$1.60.
-The same quality win can lead to either choice. This method leaves the quality verdict alone.
+At the second value, an extra $1.60 in B’s mean answer cost per task would erase its
+observed advantage. The worth result is `not_settled` at both values. The quality verdict
+continues to report which model solved more tasks.
 
 - **Input.** `net_benefit` compares one pair at a fixed sample size. Choose the value `v` of
   one more solved task before seeing the results, in the currency of both models. Use the
@@ -1233,11 +1235,18 @@ The same quality win can lead to either choice. This method leaves the quality v
   the same value. Tasks are independent draws from a population of similar tasks. A hard task
   can be both expensive and unlikely to be solved. Drawing the two differences together keeps
   that relationship. At `v = 0` the estimate is the negative of the cost difference.
-- **Decision.** Use the approximate 95% bootstrap-t range from section 26 with the same draws,
-  seed rule and minimum of 80 tasks. If the lower end is above zero, B is `worth_it`. If the
-  upper end is below zero, B is `not_worth_it`. Otherwise, including a missing range or an end
-  at zero, the result is `not_settled`. There is no adjustment for looking at several pairs,
-  prices or values. This is for one planned comparison, without early looks.
+- **Extra cost that would erase B’s gain.** Holding the observed solve rates and A’s cost fixed,
+  an increase of one currency unit per task in B’s mean cost reduces its NMB by one unit.
+  `extra_cost_per_task_to_erase_gain` is therefore `max(0, nmb)`. Zero means B is already at
+  or below break-even on the observed tasks. This descriptive amount can be reported for small
+  samples. It is `null` when a cost is missing, currencies cannot be compared, or missing marks
+  leave more than one possible mean.
+- **Interval and worth.** For at least 80 tasks, estimate an approximate 95% bootstrap-t
+  interval using the draws and seed rule in section 26. The interval applies to one
+  prespecified pair and value at a fixed sample size. Across multiple comparisons the
+  intervals are unadjusted. The result always reports `decision: "not_settled"`, including
+  when the entire interval falls on one side of zero. Rare costs can be absent from the sample,
+  as the stress check below shows.
 - **Missing costs.** Count and omit tasks without both costs. A failed request or an unknown
   cost in any repetition precludes a range. Different or unknown currencies preclude an
   estimate. The range does not cover uncertainty in prices or estimated token counts.
@@ -1263,6 +1272,11 @@ zero or ±2.5 population standard errors (SE), with ±3.5 SE also tested in the 
   lengths by 1.58 to preserve the mean. Both models share the same task length. To move the
   true mean away from zero, add a fixed charge to A or B.
 
+For calibration only, consider the rule that calls B worth the cost when both interval
+endpoints exceed zero, and calls it too expensive when both endpoints are negative.
+The tables measure how this candidate rule would behave. The method reports the interval
+and keeps worth unsettled for every sample.
+
 The limits were set before simulation. Coverage must reach 90% in each case, 85% for rare
 long answers. At break-even each wrong direction may occur at most 3.5% of the time. For a
 normal mean with known SE the chance of a correct decision is `Φ(2.5 − 1.96) ≈ 70.5%` at 2.5 SE
@@ -1271,7 +1285,7 @@ normal case. The table gives the **lowest coverage** over the shifts in each row
 at zero. Power is the share of all comparisons decided correctly at the negative / positive
 shift. A missing range counts as neither coverage nor a correct decision.
 
-| Case | Tasks | Min coverage | False yes | False no | Power at ±2.5 SE | Power at ±3.5 SE |
+| Case | Tasks | Min coverage | Interval above zero at break-even | Interval below zero at break-even | Power at ±2.5 SE | Power at ±3.5 SE |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Normal | 80 | 94.6% | 2.23% | 2.25% | 68.2% / 68.2% | 92.6% / 93.3% |
 | Normal | 200 | 95.0% | 2.48% | 2.48% | 68.2% / 69.4% | 93.1% / 93.3% |
@@ -1285,10 +1299,10 @@ shift. A missing range counts as neither coverage nor a correct decision.
 An additional stress check **missed the 3.5% target**. Both models always solve the task
 and have the same expected cost. Their log costs start with standard deviation 0.7 and
 correlation 0.5. Only B has a 1 in 50 chance of costing 30 times as much. Dividing B's costs
-by 1.58 keeps the expected costs equal. Either decision is a mistake. Each row uses 2,000
+by 1.58 keeps the expected costs equal. An interval excluding zero in either direction is a miss. Each row uses 2,000
 comparisons with 1,000 draws each.
 
-| Tasks | Wrongly called worth it | Wrongly called not worth it |
+| Tasks | Interval entirely above zero | Interval entirely below zero |
 | --- | ---: | ---: |
 | 80 | 525 (26.25%) | 0 (0.00%) |
 | 200 | 228 (11.40%) | 0 (0.00%) |
@@ -1296,10 +1310,9 @@ comparisons with 1,000 draws each.
 
 At 80 tasks the chance of seeing no such answer is `0.98^80`, about one in five.
 Resampling those tasks cannot put the missing cost back. With 10,000 draws on the same
-80-task samples, the method still wrongly favoured B in 528 of 2,000 (26.40%) comparisons.
-The minimum of 80 tasks and the nominal 95% level give no guarantee against this. If rare
-costs can differ like this, do not use the decision to choose a model without independent
-evidence about those costs.
+80-task samples, the interval still fell entirely above zero in 528 of 2,000 (26.40%)
+comparisons. Increasing the number of draws cannot recover costly tasks absent from the
+observations. This is why the interval is descriptive and worth stays unsettled.
 
 To reproduce both tables, run
 `OPENBENCH_RUN_CALIBRATION=1 pytest tests/reference/test_worth_calibration.py`.

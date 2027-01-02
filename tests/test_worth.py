@@ -33,7 +33,7 @@ def test_net_benefit_uses_the_same_tasks_once_in_both_terms():
     cb = {"c": price(2), "b": price(3, estimated=True), "a": price(2)}
     row = compare(a, b, ca, cb, value=6, task_ids=["c", "a", "a", "b"])
     # A alone solved a, B alone solved b and c. The three net gains are -7, 5 and 5.
-    assert row["nmb"] == 1
+    assert row["nmb"] == row["extra_cost_per_task_to_erase_gain"] == 1
     assert row["tasks"] == 3 and row["tasks_left_out"] == 0
     assert row["value_per_solved"] == 6 and row["currency"] == "USD"
     assert row["covers"] == "answers" and row["estimated_tokens_for"] == ["b"]
@@ -53,13 +53,14 @@ def tasks(n=MIN_TASKS):
     )
 
 
-@pytest.mark.parametrize(("value", "mean", "decision"), [
-    (4, 1, "worth_it"), (1, -0.5, "not_worth_it"), (2, 0, "not_settled"),
+@pytest.mark.parametrize(("value", "mean", "extra_cost"), [
+    (4, 1, 1), (1, -0.5, 0), (2, 0, 0),
 ])
-def test_only_a_range_clear_of_zero_settles_it(value, mean, decision):
+def test_break_even_cost_and_unsettled_status_for_any_interval(value, mean, extra_cost):
     row = compare(*tasks(), value=value)
     assert row["nmb"] == mean
-    assert row["decision"] == decision and row["unavailable_reason"] is None
+    assert row["extra_cost_per_task_to_erase_gain"] == extra_cost
+    assert row["decision"] == "not_settled" and row["unavailable_reason"] is None
     low, high = row["interval"]
     assert low < mean < high and row["confidence_level"] == 0.95
     assert (low > 0) == (mean > 0) and (high < 0) == (mean < 0)
@@ -78,14 +79,16 @@ def test_keep_the_pairing_between_quality_and_cost():
     assert varied["interval"][0] < 0 < varied["interval"][1]
 
 
-def test_swapping_models_negates_the_range_and_reverses_the_decision():
+def test_swapping_models_negates_the_range_and_changes_the_break_even_cost():
     a, b, ca, cb = tasks()
     row = compare(a, b, ca, cb, analysis_seed=7)
     assert row == compare(a, dict(reversed(b.items())), ca, cb, task_ids=list(reversed(a)), analysis_seed=7)
     swapped = compare(b, a, cb, ca, arm_a="b", arm_b="a", analysis_seed=7)
     assert row["nmb"] == -swapped["nmb"]
     assert swapped["interval"] == [-v for v in reversed(row["interval"])]
-    assert (row["decision"], swapped["decision"]) == ("not_worth_it", "worth_it")
+    assert row["decision"] == swapped["decision"] == "not_settled"
+    assert row["extra_cost_per_task_to_erase_gain"] == 0
+    assert swapped["extra_cost_per_task_to_erase_gain"] == 0.5
     assert compare(a, b, ca, cb, analysis_seed=8)["interval"] != row["interval"]
 
 
@@ -97,7 +100,7 @@ def test_at_zero_value_get_the_negative_of_the_cost_difference():
     costs = cost_difference(ca, cb, arm_a="a", arm_b="b", task_ids=a, analysis_seed=23, resamples=500)
     assert actual["nmb"] == -costs["difference"]
     assert actual["interval"] == [-v for v in reversed(costs["interval"])]
-    assert actual["decision"] == "worth_it"
+    assert actual["decision"] == "not_settled"
 
 
 def test_no_decision_from_too_few_tasks_or_too_few_different_tasks():
@@ -137,6 +140,7 @@ def test_unknown_costs_exclude_the_whole_task_and_withhold_the_range():
     del ca["t080"]
     cb["t081"] = TaskCost(None, frozenset(), False, unpriced=1)
     row = compare(a, b, ca, cb)
+    assert row["extra_cost_per_task_to_erase_gain"] is None
     assert row["tasks"] == 80 and row["tasks_left_out"] == 2
     assert row["nmb"] == -0.5
     assert row["answers_missing"] == [
@@ -148,10 +152,11 @@ def test_unknown_costs_exclude_the_whole_task_and_withhold_the_range():
     assert unknown["nmb"] is None and unknown["unavailable_reason"] == "cost_unknown"
 
 
-def test_a_failed_repetition_stops_a_decision_even_if_its_task_has_a_price():
+def test_a_failed_repetition_withholds_the_break_even_cost_and_interval():
     a, b, ca, cb = tasks()
     ca["t000"] = price(1, failed=1)
     row = compare(a, b, ca, cb)
+    assert row["extra_cost_per_task_to_erase_gain"] is None
     assert row["tasks"] == 80 and row["answers_missing"][0]["failed"] == 1
     assert row["interval"] is None and row["decision"] == "not_settled"
 
@@ -162,7 +167,8 @@ def test_currencies_must_be_known_and_agree_on_every_task():
         cb["t000"] = TaskCost(2, currency, False)
         row = compare(a, b, ca, cb)
         assert row["unavailable_reason"] in {"cost_unknown", "different_currencies"}
-        assert row["nmb"] is row["interval"] is None and row["decision"] == "not_settled"
+        assert row["nmb"] is row["interval"] is row["extra_cost_per_task_to_erase_gain"] is None
+        assert row["decision"] == "not_settled"
 
 
 def test_a_decimal_constant_cost_gap_does_not_create_spurious_certainty():
@@ -174,8 +180,8 @@ def test_a_decimal_constant_cost_gap_does_not_create_spurious_certainty():
     assert row["unavailable_reason"] == "same_on_every_task"
 
 
-@pytest.mark.parametrize(("value", "decision"), [(1, "not_worth_it"), (2, "not_settled"), (4, "worth_it")])
-def test_a_decision_has_to_hold_for_every_way_of_marking_the_gaps(value, decision):
+@pytest.mark.parametrize("value", [1, 2, 4])
+def test_missing_marks_give_the_envelope_over_all_completions(value):
     a, b, ca, cb = tasks()
     a["t000"] = b["t000"] = b["t001"] = None
     row = compare(a, b, ca, cb, value=value)
@@ -189,21 +195,8 @@ def test_a_decision_has_to_hold_for_every_way_of_marking_the_gaps(value, decisio
     assert row["interval"] == [
         min(r["interval"][0] for r in fills), max(r["interval"][1] for r in fills),
     ]
-    assert row["decision"] == decision
-    if decision != "not_settled":
-        assert all(r["decision"] == decision for r in fills)
-
-
-def test_filling_against_b_cannot_by_itself_prove_b_is_not_worth_it():
-    a, b, ca, cb = tasks()
-    # If the four unmarked answers were wrong, B would lose. If right, it would not.
-    for t in ("t000", "t002", "t004", "t006"):
-        b[t] = None
-    value = 1.55
-    pessimistic = compare(a, {t: score or 0 for t, score in b.items()}, ca, cb, value=value)
-    assert pessimistic["decision"] == "not_worth_it"
-    row = compare(a, b, ca, cb, value=value)
     assert row["decision"] == "not_settled"
+    assert row["extra_cost_per_task_to_erase_gain"] is None
 
 
 def test_many_gaps_give_bounds_only_unless_the_marks_are_irrelevant():
@@ -215,7 +208,10 @@ def test_many_gaps_give_bounds_only_unless_the_marks_are_irrelevant():
     assert row["nmb_bounds"] == [-1.5625, -0.5625]
     assert row["interval"] is None and row["decision"] == "not_settled"
     assert row["unavailable_reason"] == "too_many_missing_outcomes"
-    assert compare(a, b, ca, cb, value=0)["decision"] == "not_worth_it"
+    cost_only = compare(a, b, ca, cb, value=0)
+    assert cost_only["nmb"] == -1.0625
+    assert cost_only["extra_cost_per_task_to_erase_gain"] == 0
+    assert cost_only["decision"] == "not_settled"
 
 
 def test_a_completion_with_no_range_prevents_a_decision():
@@ -243,7 +239,9 @@ def test_what_a_quality_win_is_worth_with_saved_repetitions(tmp_path):
         for value in (1, 10)
     ]
     assert [r["tasks"] for r in rows] == [80, 80]
-    assert [(r["nmb"], r["decision"]) for r in rows] == [(-0.65, "not_worth_it"), (1.60, "worth_it")]
+    assert [r["nmb"] for r in rows] == [-0.65, 1.60]
+    assert [r["extra_cost_per_task_to_erase_gain"] for r in rows] == [0, 1.60]
+    assert all(r["decision"] == "not_settled" for r in rows)
     assert verdict["outcome"] == "better" and verdict["recommended"] == "grp_b"
 
 
@@ -252,7 +250,7 @@ def test_large_finite_values_do_not_overflow_the_mean_or_the_bootstrap_variance(
     usual = compare(a, b, ca, ca, value=1)
     large = compare(a, b, ca, ca, value=1e307)
     assert large["nmb"] == pytest.approx(5e306)
-    assert large["decision"] == "worth_it"
+    assert large["decision"] == "not_settled"
     assert [v / 1e307 for v in large["interval"]] == pytest.approx(usual["interval"])
     with pytest.raises(ValueError, match="value_per_solved"):
         compare(a, b, ca, ca, value=10**400)

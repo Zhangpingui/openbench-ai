@@ -12,8 +12,6 @@ from openbench import cost_difference as cost
 from openbench.spend import TaskCost
 from openbench.stats._validation import require_int
 
-WORTH_IT = "worth_it"
-NOT_WORTH_IT = "not_worth_it"
 NOT_SETTLED = "not_settled"
 _MAX_GAPS = 4  # at most 16 ranges
 _LEVEL = 0.95
@@ -67,9 +65,9 @@ def net_benefit(
     the results. Each task counts once. The approximate range is for this pair and value alone.
 
     ``nmb`` is the mean per task. Where missing marks could change that mean, ``nmb_bounds``
-    gives its two extremes instead. Only a range wholly on one side of zero settles the choice.
-    Rare costs the sample missed can lead to a wrong decision, particularly when only one
-    model has a long tail. See section 27 of ``docs/statistical_methodology.md``.
+    gives its two extremes. For complete costs and an identified mean, the extra mean cost
+    that would erase B's observed gain is max(0, nmb), in currency units per task.
+    The decision stays ``not_settled``: a sample can miss rare costs for either model.
     """
     value_per_solved = _amount("value_per_solved", value_per_solved)
     require_int("resamples", resamples, minimum=1)
@@ -81,7 +79,7 @@ def net_benefit(
         "a": arm_a, "b": arm_b, "value_per_solved": value_per_solved, **counts,
         "decision": NOT_SETTLED, "nmb": None, "interval": None, "currency": None,
         "method": None, "resamples": None, "confidence_level": _LEVEL, "analysis_seed": analysis_seed,
-        "unavailable_reason": None, "nmb_bounds": None,
+        "unavailable_reason": None, "nmb_bounds": None, "extra_cost_per_task_to_erase_gain": None,
         "missing_outcomes": {
             arm: sum(scores.get(t) is None for t, _, _ in known) for arm, scores in ((arm_a, a), (arm_b, b))
         },
@@ -119,6 +117,8 @@ def net_benefit(
         row["nmb"] = worst
     if counts["answers_missing"] or counts["tasks_left_out"]:
         return {**row, "unavailable_reason": cost.MISSING}
+    if not gaps:
+        row["extra_cost_per_task_to_erase_gain"] = max(0.0, worst)
     if len(known) < cost.MIN_TASKS:
         return {**row, "unavailable_reason": cost.FEW_TASKS}
     if gaps > _MAX_GAPS:
@@ -140,8 +140,4 @@ def net_benefit(
     low = _money(min(left for left, _ in ranges) * scale)
     high = _money(max(right for _, right in ranges) * scale)
     row["interval"] = [low, high]
-    if low > 0:
-        row["decision"] = WORTH_IT
-    elif high < 0:
-        row["decision"] = NOT_WORTH_IT
     return row
