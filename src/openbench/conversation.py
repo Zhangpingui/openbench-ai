@@ -52,10 +52,19 @@ class Conversation:
     schema_version: str
     messages: tuple[ConversationMessage, ...]
 
+    def __post_init__(self) -> None:
+        if not self.messages:
+            raise ConversationError("'messages' must have at least one message")
+        for position, message in enumerate(self.messages, start=1):
+            if message.role == "system" and position != 1:
+                raise ConversationError("'system' is allowed only as the first message", position)
+        if self.messages[-1].role != "user":
+            raise ConversationError("the last message must be from 'user'", len(self.messages))
+
     @property
     def has_system_message(self) -> bool:
         """True when at least one message has role ``"system"``."""
-        return any(message.role == "system" for message in self.messages)
+        return self.messages[0].role == "system"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to canonical plain dictionaries."""
@@ -153,12 +162,8 @@ def parse_conversation(raw: Any) -> Conversation:
     raw_messages = raw["messages"]
     if not isinstance(raw_messages, (list, tuple)):
         raise ConversationError(f"'messages' must be a list of messages, got {type(raw_messages).__name__}")
-    if not raw_messages:
-        raise ConversationError("'messages' must have at least one message")
 
     messages = tuple(_parse_message(item, position) for position, item in enumerate(raw_messages, start=1))
-    if not any(message.role == "user" for message in messages):
-        raise ConversationError("'messages' must contain at least one 'user' message")
 
     return Conversation(schema_version=schema_version, messages=messages)
 

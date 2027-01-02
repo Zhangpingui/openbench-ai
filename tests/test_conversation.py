@@ -137,7 +137,7 @@ def test_parse_conversation_valid_round_trip() -> None:
         ({"schema_version": "0.1", "messages": [{"role": "user", "content": "   "}]}, "'content' must be a non-empty string"),
         ({"schema_version": "0.1", "messages": [{"role": "user", "content": 123}]}, "'content' must be a non-empty string"),
         ({"schema_version": "0.1", "messages": [{"role": "user", "content": "hi", "text": "dup"}]}, "unknown field"),
-        ({"schema_version": "0.1", "messages": [{"role": "system", "content": "rules"}]}, "at least one 'user' message"),
+        ({"schema_version": "0.1", "messages": [{"role": "system", "content": "rules"}]}, "last message must be from 'user'"),
         (
             {
                 "schema_version": "0.1",
@@ -146,13 +146,27 @@ def test_parse_conversation_valid_round_trip() -> None:
                     {"role": "assistant", "content": "ready"},
                 ],
             },
-            "at least one 'user' message",
+            "last message must be from 'user'",
         ),
     ],
 )
 def test_parse_conversation_rejects_invalid_shapes(bad_value: Any, expected_fragment: str) -> None:
     with pytest.raises(ConversationError, match=expected_fragment):
         parse_conversation(bad_value)
+
+
+@pytest.mark.parametrize(
+    ("roles", "error"),
+    [
+        (["user", "assistant"], "message #2: the last message must be from 'user'"),
+        (["user", "system", "user"], "message #2: 'system' is allowed only as the first message"),
+        (["system", "user", "system", "user"], "message #3: 'system' is allowed only as the first message"),
+    ],
+)
+def test_conversation_rejects_invalid_message_order(roles: list[str], error: str) -> None:
+    messages = [{"role": role, "content": "hello"} for role in roles]
+    with pytest.raises(ConversationError, match=error):
+        parse_conversation({"schema_version": "0.1", "messages": messages})
 
 
 def test_dataset_loader_validates_conversation_and_preserves_single_turn(tmp_path: Path) -> None:
@@ -277,7 +291,7 @@ def test_cache_key_and_persistence_isolate_conversations_without_changing_single
 
     rec_c1 = cache.put(
         "mock", "m", "1.0", "ds", "0.1.0", "t1", "Same prompt",
-        ResponseItem(id="t1", response="conv1-ans"), {"temperature": 0.0}, conversation=conv_1,
+        ResponseItem(id="t1", response="partial answer", blocked_reason="content_filter"), {"temperature": 0.0}, conversation=conv_1,
     )
     assert rec_c1.conversation_sha256 == conversation_sha256(conv_1)
     assert rec_c1.to_dict()["conversation_sha256"] == conversation_sha256(conv_1)
@@ -288,7 +302,9 @@ def test_cache_key_and_persistence_isolate_conversations_without_changing_single
     hit_c1 = reloaded.get("mock", "m", "1.0", "ds", "0.1.0", "t1", "Same prompt", {"temperature": 0.0}, conversation=conv_1)
     hit_c2 = reloaded.get("mock", "m", "1.0", "ds", "0.1.0", "t1", "Same prompt", {"temperature": 0.0}, conversation=conv_2)
     assert hit_single is not None and hit_single.response == "single-ans"
-    assert hit_c1 is not None and hit_c1.response == "conv1-ans"
+    assert hit_c1 is not None and hit_c1.response == "partial answer"
+    assert hit_c1.blocked_reason == "content_filter"
+    assert hit_c1.conversation_sha256 == conversation_sha256(conv_1)
     assert hit_c2 is None
 
 
